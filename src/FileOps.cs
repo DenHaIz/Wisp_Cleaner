@@ -95,7 +95,41 @@ namespace Wisp
                 if ((attrs & FileAttributes.ReparsePoint) != 0) return false;
             }
             catch { }
-            return true;
+            return !LinkOnTheWay(n);
+        }
+
+        /// <summary>
+        /// A junction or symbolic link on the way to the folder that a user could have made: a link swapped in for
+        /// "…\AppData\Roaming\Zoom" would turn its "logs" into C:\Windows\Logs. Links at or above a profile folder
+        /// (a moved C:\Users, say) are made by administrators and allowed.
+        /// </summary>
+        static bool LinkOnTheWay(string norm)
+        {
+            string p = norm.TrimEnd('\\');
+            while (p.Length > 3)
+            {
+                FileAttributes a;
+                try { a = File.GetAttributes(p); }
+                catch (FileNotFoundException) { a = 0; }
+                catch (DirectoryNotFoundException) { a = 0; }
+                catch { return true; }
+                if ((a & FileAttributes.ReparsePoint) != 0)
+                {
+                    string link = Norm(p);
+                    bool profileOrAbove = false;
+                    try
+                    {
+                        foreach (var u in UserProfiles.All)
+                            if (Norm(u.Dir).StartsWith(link, StringComparison.OrdinalIgnoreCase)) { profileOrAbove = true; break; }
+                    }
+                    catch { }
+                    if (!profileOrAbove) return true;
+                }
+                string parent = Path.GetDirectoryName(p);
+                if (parent == null) break;
+                p = parent.TrimEnd('\\');
+            }
+            return false;
         }
 
         public static bool IsUnder(string path, string root)

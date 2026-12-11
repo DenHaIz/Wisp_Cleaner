@@ -24,12 +24,34 @@ namespace Wisp
             public string szTypeName;
         }
 
+        // shellapi.h packs its structures to 1 byte on 32-bit Windows only; on 64-bit they are naturally aligned.
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
-        struct SHQUERYRBINFO
+        struct SHQUERYRBINFO32
         {
             public int cbSize;
             public long i64Size;
             public long i64NumItems;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SHQUERYRBINFO64
+        {
+            public int cbSize;
+            public long i64Size;
+            public long i64NumItems;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 1)]
+        struct SHFILEOPSTRUCT32
+        {
+            public IntPtr hwnd;
+            public uint wFunc;
+            public string pFrom;
+            public string pTo;
+            public ushort fFlags;
+            public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            public string lpszProgressTitle;
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -57,14 +79,20 @@ namespace Wisp
         [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
         public static extern int SetWindowTheme(IntPtr hwnd, string subAppName, string subIdList);
 
-        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-        static extern int SHQueryRecycleBin(string rootPath, ref SHQUERYRBINFO info);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHQueryRecycleBinW")]
+        static extern int SHQueryRecycleBin32(string rootPath, ref SHQUERYRBINFO32 info);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHQueryRecycleBinW")]
+        static extern int SHQueryRecycleBin64(string rootPath, ref SHQUERYRBINFO64 info);
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         static extern int SHEmptyRecycleBin(IntPtr hwnd, string rootPath, uint flags);
 
-        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
         static extern int SHFileOperation(ref SHFILEOPSTRUCT op);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
+        static extern int SHFileOperation32(ref SHFILEOPSTRUCT32 op);
 
         [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)]
         static extern int SHLoadIndirectString(string source, StringBuilder outBuf, int outSize, IntPtr reserved);
@@ -115,10 +143,22 @@ namespace Wisp
         /// <summary>Total size and item count of the Recycle Bin on all drives.</summary>
         public static bool QueryRecycleBin(out long size, out long count)
         {
-            var info = new SHQUERYRBINFO { cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO)) };
-            int hr = SHQueryRecycleBin(null, ref info);
-            size = info.i64Size;
-            count = info.i64NumItems;
+            int hr;
+            if (IntPtr.Size == 8)
+            {
+                var info = new SHQUERYRBINFO64 { cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO64)) };
+                hr = SHQueryRecycleBin64(null, ref info);
+                size = info.i64Size;
+                count = info.i64NumItems;
+            }
+            else
+            {
+                var info = new SHQUERYRBINFO32 { cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO32)) };
+                hr = SHQueryRecycleBin32(null, ref info);
+                size = info.i64Size;
+                count = info.i64NumItems;
+            }
+            if (hr != 0) { size = 0; count = 0; }
             return hr == 0;
         }
 
@@ -132,17 +172,27 @@ namespace Wisp
         /// <summary>Moves files or folders to the Recycle Bin without any shell UI. False if anything failed.</summary>
         public static bool MoveToRecycleBin(IEnumerable<string> paths)
         {
+            return MoveToRecycleBin(paths, false);
+        }
+
+        /// <summary>
+        /// As above; warnIfPermanent: what cannot go to the Recycle Bin (too big for it, a network or USB drive,
+        /// the bin turned off) is not destroyed silently — Windows asks first.
+        /// </summary>
+        public static bool MoveToRecycleBin(IEnumerable<string> paths, bool warnIfPermanent)
+        {
             var sb = new StringBuilder();
             foreach (string p in paths) sb.Append(p).Append('\0');
             if (sb.Length == 0) return true;
             sb.Append('\0');
-            var op = new SHFILEOPSTRUCT
+            // FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI (+ FOF_WANTNUKEWARNING)
+            ushort flags = (ushort)(0x0004 | 0x0010 | 0x0040 | 0x0400 | (warnIfPermanent ? 0x4000 : 0));
+            if (IntPtr.Size == 4)
             {
-                wFunc = 0x0003, // FO_DELETE
-                pFrom = sb.ToString(),
-                // FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI
-                fFlags = 0x0004 | 0x0010 | 0x0040 | 0x0400,
-            };
+                var op32 = new SHFILEOPSTRUCT32 { wFunc = 0x0003 /* FO_DELETE */, pFrom = sb.ToString(), fFlags = flags };
+                return SHFileOperation32(ref op32) == 0 && !op32.fAnyOperationsAborted;
+            }
+            var op = new SHFILEOPSTRUCT { wFunc = 0x0003 /* FO_DELETE */, pFrom = sb.ToString(), fFlags = flags };
             return SHFileOperation(ref op) == 0 && !op.fAnyOperationsAborted;
         }
 

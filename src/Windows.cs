@@ -112,7 +112,8 @@ namespace Wisp
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (!closingDone)
+            // Only a close by the user fades out first; Windows shutting down or the app exiting is never held up.
+            if (!closingDone && (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.None))
             {
                 e.Cancel = true;
                 Finish(DialogResult.Cancel);

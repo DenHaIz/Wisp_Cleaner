@@ -347,29 +347,34 @@ namespace Wisp
                 }
                 long freed = 0;
                 int failed = 0;
-                foreach (var t in targets)
-                {
-                    try { freed += Browsers.Clean(t.Profile, t.What, ref failed); } catch { failed++; }
-                }
                 var sizes = new List<Tuple<CatItem, long>>();
-                foreach (var ci in items)
+                List<string> run = null;
+                try
                 {
-                    var t = (Target)ci.Tag;
-                    if (targets.Any(x => x.Profile == t.Profile && x.What == t.What))
-                        sizes.Add(Tuple.Create(ci, Browsers.Measure(t.Profile, t.What)));
+                    foreach (var t in targets)
+                    {
+                        try { freed += Browsers.Clean(t.Profile, t.What, ref failed); } catch { failed++; }
+                    }
+                    foreach (var ci in items)
+                    {
+                        var t = (Target)ci.Tag;
+                        if (targets.Any(x => x.Profile == t.Profile && x.What == t.What))
+                            sizes.Add(Tuple.Create(ci, Browsers.Measure(t.Profile, t.What)));
+                    }
+                    run = RunningNames(all);
+                    if (freed > 0) History.Add(HistoryKind.Browsers, freed, string.Join(", ", targets.Select(t => t.Profile.Title + ": " + DataName(t.What))));
                 }
-                var run = RunningNames(all);
-                History.Add(HistoryKind.Browsers, freed, string.Join(", ", targets.Select(t => t.Profile.Title + ": " + DataName(t.What))));
+                catch { }
                 Post(() =>
                 {
                     foreach (var s in sizes) { s.Item1.Size = s.Item2; list.SizeArrived(s.Item1); }
-                    running = run;
+                    if (run != null) running = run;
                     cleaning = false;
                     Host.EndBusy();
                     UpdateButtons();
                     string text = L.T("Браузеры очищены: ", "Browsers cleaned: ") + L.Size(freed);
-                    if (failed > 0) text += L.T(" · занятых файлов пропущено: ", " · files in use skipped: ") + failed;
-                    Host.ShowToast(text, ToastKind.Success);
+                    if (failed > 0) text += L.T(" · не удалось удалить файлов (заняты или защищены): ", " · files that could not be deleted (in use or protected): ") + failed;
+                    Host.ShowToast(text, failed > 0 ? (freed > 0 ? ToastKind.Info : ToastKind.Error) : ToastKind.Success);
                 });
             }) { IsBackground = true };
             th.Start();

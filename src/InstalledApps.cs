@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
@@ -94,17 +95,27 @@ namespace Wisp
         /// <summary>The entry is in the registry of a user who is not signed in (HKEY_USERS\WispUser_SID).</summary>
         public bool Offline { get { return Hive == RegistryHive.Users && KeyPath.StartsWith(UserHives.MountPrefix, StringComparison.OrdinalIgnoreCase); } }
 
+        /// <summary>Whether the program is still there; true when it cannot be told (never "gone" on a failed look).</summary>
         public bool StillInstalled()
         {
-            if (Kind == AppKind.Store) return StoreApps.IsInstalled(PackageFullName, UserSid);
-            if (Orphan) return Directory.Exists(InstallLocation);
+            if (Kind == AppKind.Store) return StoreApps.IsInstalled(PackageFullName, UserSid) != false;
+            if (Orphan) return !Secure.Gone(InstallLocation);
             try
             {
                 // A signed-out user's entry: their registry is loaded for the look.
                 using (Offline ? UserHives.Load(new[] { UserSid }) : null)
-                using (var b = RegistryKey.OpenBaseKey(Hive, View))
-                using (var k = b.OpenSubKey(KeyPath + "\\" + KeyName))
-                    return k != null;
+                {
+                    string path = KeyPath;
+                    if (Offline && !UserHives.IsMounted(UserSid))
+                    {
+                        // Signed in since the list was read: the entry is under HKEY_USERS\SID now. Neither: cannot tell.
+                        if (!UserHives.IsSignedIn(UserSid)) return true;
+                        path = UserHives.Online(KeyPath);
+                    }
+                    using (var b = RegistryKey.OpenBaseKey(Hive, View))
+                    using (var k = b.OpenSubKey(path + "\\" + KeyName))
+                        return k != null;
+                }
             }
             catch { return true; }
         }
@@ -192,7 +203,8 @@ namespace Wisp
                     if (ud == null) return;
                     foreach (string sid in ud.GetSubKeyNames())
                     {
-                        if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase)) continue;   // S-1-5-18: for everyone, listed above
+                        // Real accounts, local/domain and Entra ID; S-1-5-18: for everyone, listed above.
+                        if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) && !sid.StartsWith("S-1-12-1-", StringComparison.OrdinalIgnoreCase)) continue;
                         string products = UserData + "\\" + sid + @"\Products";
                         using (var root = Reg.Open(RegistryHive.LocalMachine, RegistryView.Registry64, products))
                         {
@@ -346,12 +358,14 @@ namespace Wisp
 
         /// <summary>
         /// Uninstalls one program and waits for it to finish. Quiet when the program supports it
-        /// (MSI, QuietUninstallString), otherwise its own uninstaller window is shown.
-        /// Returns true when the program is gone afterwards.
+        /// (MSI, QuietUninstallString), otherwise its own uninstaller window is shown. Removed only when the
+        /// program is gone afterwards; StillRunning when the uninstaller (or what it started) still runs after
+        /// Stop or the time limit — then nothing is known yet; Failed with Windows' reason otherwise.
         /// </summary>
-        public static bool Uninstall(InstalledApp app, Func<bool> cancel)
+        public static UninstallOutcome Uninstall(InstalledApp app, Func<bool> cancel, out string reason)
         {
-            if (!app.CanRunUninstaller) return false;
+            reason = null;
+            if (!app.CanRunUninstaller) return UninstallOutcome.Failed;
             string exe, args;
             bool interactive = false;
             if (app.IsMsi)
@@ -376,40 +390,87 @@ namespace Wisp
                     args = Regex.Replace(args, @"/I\s*\{", "/X{", RegexOptions.IgnoreCase);
             }
 
+            exe = Secure.Tool(exe);
+            bool msi = Path.GetFileName(exe).Equals("msiexec.exe", StringComparison.OrdinalIgnoreCase);
+            var total = Stopwatch.StartNew();
+            using (var job = new ProcessJob())
+            {
+                int code = 0;
+                for (int attempt = 0; ; attempt++)
+                {
+                    IntPtr h = Start(app, exe, args, interactive);
+                    try
+                    {
+                        job.Add(h);
+                        // Waits for the uninstaller itself; Stop leaves it running, and the program as "not known yet".
+                        while (!ProcessJob.Exited(h, 500))
+                        {
+                            if (cancel != null && cancel()) return UninstallOutcome.StillRunning;
+                            if (!interactive && total.Elapsed > TimeSpan.FromMinutes(30)) return UninstallOutcome.StillRunning;
+                        }
+                        code = ProcessJob.ExitCode(h);
+                    }
+                    finally { ProcessJob.Close(h); }
+                    // 1618: another installation is running (Windows Update, a previous msiexec still finishing) — wait and retry.
+                    if (msi && code == 1618 && attempt < 8)
+                    {
+                        for (int i = 0; i < 20; i++)
+                        {
+                            if (cancel != null && cancel()) return UninstallOutcome.Failed;
+                            System.Threading.Thread.Sleep(500);
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                // What the uninstaller started (a copy of itself in %TEMP%, a setup.exe) is waited for too.
+                while (job.Active > 0)
+                {
+                    if (cancel != null && cancel()) return UninstallOutcome.StillRunning;
+                    if (!interactive && total.Elapsed > TimeSpan.FromMinutes(30)) return UninstallOutcome.StillRunning;
+                    System.Threading.Thread.Sleep(500);
+                }
+                // Many uninstallers (NSIS, Inno) copy themselves to %TEMP% and may leave the job: wait for the entry
+                // to disappear while such helper processes run, or a few seconds for quiet removals.
+                var sw = Stopwatch.StartNew();
+                while (app.StillInstalled())
+                {
+                    if (cancel != null && cancel()) return UninstallOutcome.StillRunning;
+                    bool helpers = UninstallerHelpersRunning();
+                    if (!helpers && sw.ElapsedMilliseconds > (interactive ? 8000 : 15000)) break;
+                    if (sw.Elapsed > TimeSpan.FromMinutes(30)) return UninstallOutcome.StillRunning;
+                    System.Threading.Thread.Sleep(500);
+                }
+                if (!app.StillInstalled()) return UninstallOutcome.Removed;
+                if (msi && (code == 1602 || code == 1223)) reason = L.T("удаление отменено", "the removal was cancelled");
+                else if (code != 0 && code != 3010 && code != 1641)
+                    reason = (msi ? "msiexec: " : L.T("код выхода ", "exit code ")) + code +
+                             (msi ? " — " + new System.ComponentModel.Win32Exception(code).Message : "");
+                else reason = L.T("программа осталась в списке", "the program is still in the list");
+                return UninstallOutcome.Failed;
+            }
+        }
+
+        /// <summary>Starts the uninstaller as the right account; returns its process handle (the caller closes it).</summary>
+        static IntPtr Start(InstalledApp app, string exe, string args, bool interactive)
+        {
             if (app.UserSid != null && string.Equals(app.UserSid, Secure.ShellSid, StringComparison.OrdinalIgnoreCase))
             {
-                // A per-user entry can be written without administrator rights: never run it elevated.
-                Secure.WaitAndClose(Secure.StartAsUser(exe, args, true));
-            }
-            else if (app.UserSid != null)
-            {
-                // This app's own account, entered at the UAC prompt (not the signed-in user): its entry,
-                // its rights. Programs of other users never get here (CanRunUninstaller).
-                using (var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = !interactive }))
+                // A per-user entry can be written without administrator rights: never run it elevated — unless the
+                // uninstaller itself demands it (740) and the signed-in user is this very administrator.
+                try { return Secure.StartAsUser(exe, args, true); }
+                catch (System.ComponentModel.Win32Exception ex)
                 {
-                    if (p != null) p.WaitForExit();
+                    if (ex.NativeErrorCode != 740 || !string.Equals(Secure.SelfSid, Secure.ShellSid, StringComparison.OrdinalIgnoreCase)) throw;
                 }
             }
-            else
+            // This app's own account (its entry, its rights) or the machine's. Programs of other users never get here
+            // (CanRunUninstaller).
+            using (var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = !interactive }))
             {
-                var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = !interactive };
-                using (var p = Process.Start(psi))
-                {
-                    if (p != null) p.WaitForExit();
-                }
+                if (p == null) throw new InvalidOperationException(L.T("деинсталлятор не запустился", "the uninstaller did not start"));
+                return ProcessJob.Open(p.Id);
             }
-            // Many uninstallers (NSIS, Inno) copy themselves to %TEMP% and exit at once: wait for the
-            // entry to disappear while such helper processes run, or a few seconds for quiet removals.
-            var sw = Stopwatch.StartNew();
-            while (app.StillInstalled())
-            {
-                if (cancel != null && cancel()) break;
-                bool helpers = UninstallerHelpersRunning();
-                if (!helpers && sw.ElapsedMilliseconds > (interactive ? 8000 : 15000)) break;
-                if (sw.Elapsed > TimeSpan.FromMinutes(30)) break;
-                System.Threading.Thread.Sleep(500);
-            }
-            return !app.StillInstalled();
         }
 
         static bool UninstallerHelpersRunning()
@@ -428,6 +489,91 @@ namespace Wisp
             }
             catch { }
             return false;
+        }
+    }
+
+    enum UninstallOutcome { Removed, Failed, StillRunning }
+
+    /// <summary>
+    /// The uninstaller and whatever it starts, so the wait lasts until all of them have ended (a job object; nothing
+    /// is ended when it closes).
+    /// </summary>
+    class ProcessJob : IDisposable
+    {
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern IntPtr CreateJobObject(IntPtr attrs, string name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info, int size, IntPtr returned);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern uint WaitForSingleObject(IntPtr h, uint ms);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetExitCodeProcess(IntPtr h, out int code);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+        {
+            public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+            public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
+        }
+
+        IntPtr job;
+        bool any;
+
+        public ProcessJob() { job = CreateJobObject(IntPtr.Zero, null); }
+
+        /// <summary>Adds a started process (it needs SET_QUOTA and TERMINATE access; otherwise only the process itself is waited for).</summary>
+        public void Add(IntPtr process)
+        {
+            if (job != IntPtr.Zero && process != IntPtr.Zero && AssignProcessToJobObject(job, process)) any = true;
+        }
+
+        /// <summary>Processes of the job still running (0 when none were added).</summary>
+        public int Active
+        {
+            get
+            {
+                if (!any || job == IntPtr.Zero) return 0;
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+                return QueryInformationJobObject(job, 1 /* JobObjectBasicAccountingInformation */, out info,
+                    Marshal.SizeOf(typeof(JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), IntPtr.Zero) ? (int)info.ActiveProcesses : 0;
+            }
+        }
+
+        /// <summary>A handle to wait on, read the exit code of and put in a job.</summary>
+        public static IntPtr Open(int pid)
+        {
+            // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE
+            IntPtr h = OpenProcess(0x00100000 | 0x1000 | 0x0100 | 0x0001, false, pid);
+            if (h == IntPtr.Zero) h = OpenProcess(0x00100000 | 0x1000, false, pid);
+            return h;
+        }
+
+        public static bool Exited(IntPtr h, int waitMs)
+        {
+            return h == IntPtr.Zero || WaitForSingleObject(h, (uint)waitMs) != 0x102 /* WAIT_TIMEOUT */;
+        }
+
+        public static int ExitCode(IntPtr h)
+        {
+            int code;
+            return h != IntPtr.Zero && GetExitCodeProcess(h, out code) ? code : 0;
+        }
+
+        public static void Close(IntPtr h)
+        {
+            if (h != IntPtr.Zero) CloseHandle(h);
+        }
+
+        public void Dispose()
+        {
+            if (job != IntPtr.Zero) CloseHandle(job);
+            job = IntPtr.Zero;
         }
     }
 
@@ -567,34 +713,68 @@ namespace Wisp
             catch { return null; }
         }
 
-        public static bool IsInstalled(string fullName, string sid)
+        /// <summary>
+        /// Whether the package is still there; null when PowerShell could not tell (Get-AppxPackage fails in
+        /// some hosts on 24H2 with TypeInitializationException) — "could not ask" must never read as "gone".
+        /// </summary>
+        public static bool? IsInstalled(string fullName, string sid)
         {
-            string output = PowerShell("$ErrorActionPreference='SilentlyContinue'; if (Get-AppxPackage" + UserArg(sid) + " | Where-Object { $_.PackageFullName -eq '" +
-                fullName.Replace("'", "''") + "' }) { 'yes' }", 30000);
-            return output.Trim() == "yes";
+            string error;
+            return IsInstalled(fullName, sid, out error);
         }
 
+        static bool? IsInstalled(string fullName, string sid, out string error)
+        {
+            string output = PowerShell("try { $p = @(Get-AppxPackage" + UserArg(sid) + " -ErrorAction Stop | Where-Object { $_.PackageFullName -eq '" +
+                fullName.Replace("'", "''") + "' }); if ($p.Count -gt 0) { 'yes' } else { 'no' } } catch { 'err ' + $_.Exception.Message }", 60000);
+            string last = LastLine(output);
+            error = last.StartsWith("err ") ? last.Substring(4) : last.Length == 0 ? "PowerShell" : last;
+            if (last == "yes") return true;
+            if (last == "no") return false;
+            return null;
+        }
+
+        /// <summary>Removes the package; throws with Windows' own reason when it is still there or cannot be checked.</summary>
         public static bool Uninstall(InstalledApp app)
         {
-            PowerShell("Remove-AppxPackage -Package '" + app.PackageFullName.Replace("'", "''") + "'" + UserArg(app.UserSid), 5 * 60000);
-            return !IsInstalled(app.PackageFullName, app.UserSid);
+            string removeOut = PowerShell("try { Remove-AppxPackage -Package '" + app.PackageFullName.Replace("'", "''") + "'" + UserArg(app.UserSid) +
+                " -ErrorAction Stop; 'ok' } catch { 'err ' + $_.Exception.Message }", 5 * 60000);
+            string checkError;
+            bool? still = IsInstalled(app.PackageFullName, app.UserSid, out checkError);
+            if (still == false) return true;
+            string last = LastLine(removeOut);
+            if (last.StartsWith("err ")) throw new InvalidOperationException(last.Substring(4).Trim());
+            if (still == null)
+                throw new InvalidOperationException(L.T("не удалось проверить результат: ", "could not check the result: ") + checkError);
+            return false;
+        }
+
+        static string LastLine(string output)
+        {
+            var lines = (output ?? "").Split('\n').Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
+            return lines.Count > 0 ? lines[lines.Count - 1] : "";
         }
 
         static string PowerShell(string script, int timeoutMs)
         {
+            script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script;
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-            var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded)
+            var psi = new ProcessStartInfo(Secure.Tool("powershell.exe"), "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded)
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8,
             };
             using (var p = Process.Start(psi))
             {
+                // Read as it comes, so the time limit holds even if PowerShell (or AppX) hangs.
+                var sb = new StringBuilder();
+                p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
                 p.ErrorDataReceived += (s, e) => { };
+                p.BeginOutputReadLine();
                 p.BeginErrorReadLine();
-                string output = p.StandardOutput.ReadToEnd();
-                if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } }
-                return output;
+                if (p.WaitForExit(timeoutMs)) p.WaitForExit();
+                else { try { p.Kill(); } catch { } }
+                lock (sb) return sb.ToString();
             }
         }
     }

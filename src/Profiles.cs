@@ -95,6 +95,11 @@ namespace Wisp
         public static string Expand(string text, string sid)
         {
             if (string.IsNullOrEmpty(text) || text.IndexOf('%') < 0) return text ?? "";
+            // A machine value with a per-user variable: whose profile is meant cannot be told — this app's account
+            // (another administrator, or administrator protection's own account) is surely not the answer.
+            if (sid == null)
+                foreach (string v in userVars)
+                    if (text.IndexOf("%" + v + "%", StringComparison.OrdinalIgnoreCase) >= 0) return text;
             if (sid != null && !string.Equals(sid, Secure.SelfSid, StringComparison.OrdinalIgnoreCase))
             {
                 var u = BySid(sid);

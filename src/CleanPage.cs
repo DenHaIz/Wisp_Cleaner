@@ -297,6 +297,24 @@ namespace Wisp
 
             var th = new Thread(() =>
             {
+                try { ScanNow(gen); }
+                catch (Exception ex)
+                {
+                    // Never a dead page: the scan ends, with what is known so far.
+                    RunUI(() =>
+                    {
+                        ScanDone(gen);
+                        Host.ShowToast(L.T("Анализ прерван: ", "The scan stopped: ") + ex.Message, ToastKind.Error);
+                    });
+                }
+            }) { IsBackground = true };
+            th.SetApartmentState(ApartmentState.STA);
+            th.Start();
+        }
+
+        void ScanNow(int gen)
+        {
+            {
                 var built = CleanCatalog.Build();
                 var made = built.Select(MakeCat).ToList();
                 RunUI(() =>
@@ -319,9 +337,7 @@ namespace Wisp
                     ring.SetBytes(SelectedBytes());
                 }), null);
                 RunUI(() => ScanDone(gen));
-            }) { IsBackground = true };
-            th.SetApartmentState(ApartmentState.STA);
-            th.Start();
+            }
         }
 
         CatGroup MakeCat(CleanGroup g)
@@ -385,15 +401,20 @@ namespace Wisp
 
             var th = new Thread(() =>
             {
-                var result = Cleaner.Clean(items, (freed, total) => Post(() =>
+                var result = new CleanResult();
+                try
                 {
-                    ring.SetProgress(total > 0 ? (float)Math.Min(1.0, freed / (double)total) : 1f);
-                    ring.SetBytes(freed);
-                    ring.Caption = L.T("очистка… ", "cleaning… ") + (total > 0 ? (int)(100.0 * freed / total) : 100) + "%";
-                }));
-                History.Add(HistoryKind.Manual, result.Freed, string.Join(", ", result.Items));
-                // Re-measure quietly so the list shows what is left (files in use, etc.).
-                Cleaner.Scan(groups.Where(g => g.Items.Any(items.Contains)), null, null);
+                    result = Cleaner.Clean(items, (freed, total) => Post(() =>
+                    {
+                        ring.SetProgress(total > 0 ? (float)Math.Min(1.0, freed / (double)total) : 1f);
+                        ring.SetBytes(freed);
+                        ring.Caption = L.T("очистка… ", "cleaning… ") + (total > 0 ? (int)(100.0 * freed / total) : 100) + "%";
+                    }));
+                    if (result.Freed > 0) History.Add(HistoryKind.Manual, result.Freed, string.Join(", ", result.Items));
+                    // Re-measure quietly so the list shows what is left (files in use, etc.).
+                    Cleaner.Scan(groups.Where(g => g.Items.Any(items.Contains)), null, null);
+                }
+                catch { }
                 RunUI(() => CleanDone(result));
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.STA);

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -14,7 +15,7 @@ namespace Wisp
     /// list is read or a removal runs, and unloaded right after: a user signing in while their file is loaded
     /// elsewhere would get a temporary profile. Mounts are counted (nested scopes share one), never made for a
     /// user who is signed in, released at exit and on a crash, and stale ones from an earlier run are unloaded
-    /// at the first use.
+    /// at the first use. An unload that fails (someone holds a key open) is retried until it succeeds.
     /// </summary>
     static class UserHives
     {
@@ -28,12 +29,16 @@ namespace Wisp
         }
 
         static readonly Dictionary<string, Mount> mounts = new Dictionary<string, Mount>(StringComparer.OrdinalIgnoreCase);
+        static readonly HashSet<string> stuck = new HashSet<string>(StringComparer.OrdinalIgnoreCase);   // mount names whose unload failed
         static readonly object sync = new object();
         static bool ready;
         static readonly List<string> failed = new List<string>();
 
         /// <summary>Users whose registry could not be loaded the last time all were (their file is locked or damaged).</summary>
         public static List<string> Failed { get { lock (sync) return failed.ToList(); } }
+
+        /// <summary>Mounts that could not be unloaded yet (a key of them is held open somewhere).</summary>
+        public static List<string> Stuck { get { lock (sync) return stuck.ToList(); } }
 
         static readonly IntPtr HKEY_USERS = new IntPtr(unchecked((int)0x80000003));
 
@@ -43,66 +48,68 @@ namespace Wisp
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
         static extern int RegUnLoadKey(IntPtr key, string subKey);
 
-        [StructLayout(LayoutKind.Sequential)]
-        struct LUID { public uint Low; public int High; }
-
-        [StructLayout(LayoutKind.Sequential)]
-        struct TOKEN_PRIVILEGES { public uint Count; public LUID Luid; public uint Attributes; }
-
-        [DllImport("advapi32.dll", SetLastError = true)]
-        static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
-        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        static extern bool LookupPrivilegeValue(string system, string name, out LUID luid);
-        [DllImport("advapi32.dll", SetLastError = true)]
-        static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES state, uint length, IntPtr previous, IntPtr returned);
-        [DllImport("kernel32.dll")]
-        static extern IntPtr GetCurrentProcess();
-        [DllImport("kernel32.dll")]
-        static extern bool CloseHandle(IntPtr h);
-
-        /// <summary>Loading and unloading a registry file needs these two privileges, which administrators have but are off by default.</summary>
-        static void EnablePrivileges()
+        /// <summary>Loading and unloading a registry file needs these two privileges; they are on only while it is done.</summary>
+        static IDisposable Privileged()
         {
-            IntPtr token;
-            if (!OpenProcessToken(GetCurrentProcess(), 0x0020 | 0x0008 /* ADJUST_PRIVILEGES | QUERY */, out token)) return;
+            return Secure.Privileges("SeRestorePrivilege", "SeBackupPrivilege");
+        }
+
+        /// <summary>Another Wisp Cleaner (another administrator's session on a terminal server) may have mounts of its own.</summary>
+        static bool OtherInstanceRunning()
+        {
             try
             {
-                foreach (string name in new[] { "SeRestorePrivilege", "SeBackupPrivilege" })
-                {
-                    var tp = new TOKEN_PRIVILEGES { Count = 1, Attributes = 0x2 /* SE_PRIVILEGE_ENABLED */ };
-                    if (LookupPrivilegeValue(null, name, out tp.Luid)) AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
-                }
+                using (var self = Process.GetCurrentProcess())
+                    foreach (var p in Process.GetProcesses())
+                        using (p)
+                        {
+                            if (p.Id == self.Id) continue;
+                            string n = p.ProcessName;
+                            if (n.StartsWith("WispCleaner", StringComparison.OrdinalIgnoreCase)) return true;
+                        }
             }
-            finally { CloseHandle(token); }
+            catch { }
+            return false;
         }
 
         static void Prepare()
         {
             if (ready) return;
             ready = true;
-            EnablePrivileges();
-            // Whatever an earlier run left loaded (it was killed in the middle) goes first.
-            try
-            {
-                foreach (string name in Registry.Users.GetSubKeyNames())
-                    if (name.StartsWith(MountPrefix, StringComparison.OrdinalIgnoreCase)) Unload(name);
-            }
-            catch { }
-            AppDomain.CurrentDomain.ProcessExit += (s, e) => ReleaseAll();
-            AppDomain.CurrentDomain.UnhandledException += (s, e) => ReleaseAll();
+            // Whatever an earlier run left loaded (it was killed in the middle) goes first — unless another copy
+            // of the app is running, whose live mounts these may be.
+            if (!OtherInstanceRunning())
+                try
+                {
+                    foreach (string name in Registry.Users.GetSubKeyNames())
+                        if (name.StartsWith(MountPrefix, StringComparison.OrdinalIgnoreCase) && !Unload(name)) stuck.Add(name);
+                }
+                catch { }
+            AppDomain.CurrentDomain.ProcessExit += (s, e) => ReleaseAll(2);
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => ReleaseAll(2);
         }
 
-        static bool Unload(string name)
+        static bool Unload(string name, int tries = 10)
         {
-            for (int i = 0; i < 10; i++)
-            {
-                // Registry handles the program dropped without closing keep a hive loaded.
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                if (RegUnLoadKey(HKEY_USERS, name) == 0) return true;
-                System.Threading.Thread.Sleep(100);
-            }
+            using (Privileged())
+                for (int i = 0; i < tries; i++)
+                {
+                    // Registry handles the program dropped without closing keep a hive loaded.
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    int rc = RegUnLoadKey(HKEY_USERS, name);
+                    if (rc == 0 || rc == 2 /* not loaded */) return true;
+                    System.Threading.Thread.Sleep(100);
+                }
             return false;
+        }
+
+        /// <summary>Retries the unloads that failed before (called with the lock held).</summary>
+        static void RetryStuck()
+        {
+            foreach (string name in stuck.ToList())
+                if (!mounts.Keys.Any(sid => name.StartsWith(MountPrefix + sid, StringComparison.OrdinalIgnoreCase)) && Unload(name, 2))
+                    stuck.Remove(name);
         }
 
         static HashSet<string> SignedIn()
@@ -111,6 +118,18 @@ namespace Wisp
             try { foreach (string n in Registry.Users.GetSubKeyNames()) set.Add(n); }
             catch { }
             return set;
+        }
+
+        /// <summary>The user is signed in now: their registry is under HKEY_USERS\SID.</summary>
+        public static bool IsSignedIn(string sid)
+        {
+            return sid != null && SignedIn().Contains(sid);
+        }
+
+        /// <summary>This app has the user's registry loaded under HKEY_USERS\WispUser_SID at the moment.</summary>
+        public static bool IsMounted(string sid)
+        {
+            lock (sync) return sid != null && mounts.ContainsKey(sid);
         }
 
         /// <summary>Profiles whose registry is closed now: not signed in, with a registry file on the disk.</summary>
@@ -154,22 +173,32 @@ namespace Wisp
             lock (sync)
             {
                 Prepare();
+                RetryStuck();
                 var online = SignedIn();
-                foreach (string sid in sids.Where(s => s != null).Distinct(StringComparer.OrdinalIgnoreCase))
-                {
-                    Mount m;
-                    if (mounts.TryGetValue(sid, out m)) { m.Count++; taken.Add(sid); continue; }
-                    if (online.Contains(sid)) continue;   // signed in: their registry is under HKEY_USERS already
-                    var u = UserProfiles.BySid(sid);
-                    if (u == null) continue;
-                    string file = Path.Combine(u.Dir, "NTUSER.DAT");
-                    if (!File.Exists(file) || RegLoadKey(HKEY_USERS, MountPrefix + sid, file) != 0) continue;
-                    m = new Mount { Sid = sid, Count = 1 };
-                    string classes = Path.Combine(u.Local, @"Microsoft\Windows\UsrClass.dat");
-                    if (File.Exists(classes) && RegLoadKey(HKEY_USERS, MountPrefix + sid + "_Classes", classes) == 0) m.Classes = true;
-                    mounts[sid] = m;
-                    taken.Add(sid);
-                }
+                using (Privileged())
+                    foreach (string sid in sids.Where(s => s != null).Distinct(StringComparer.OrdinalIgnoreCase))
+                    {
+                        Mount m;
+                        if (mounts.TryGetValue(sid, out m)) { m.Count++; taken.Add(sid); continue; }
+                        if (online.Contains(sid)) continue;   // signed in: their registry is under HKEY_USERS already
+                        var u = UserProfiles.BySid(sid);
+                        if (u == null) continue;
+                        string file = Path.Combine(u.Dir, "NTUSER.DAT");
+                        if (!File.Exists(file)) continue;
+                        if (online.Contains(MountPrefix + sid))
+                        {
+                            // Left loaded by a failed unload (or another copy of the app): try to let it go first.
+                            if (!Unload(MountPrefix + sid, 2)) continue;
+                            if (online.Contains(MountPrefix + sid + "_Classes")) Unload(MountPrefix + sid + "_Classes", 2);
+                            stuck.Remove(MountPrefix + sid);
+                        }
+                        if (RegLoadKey(HKEY_USERS, MountPrefix + sid, file) != 0) continue;
+                        m = new Mount { Sid = sid, Count = 1 };
+                        string classes = Path.Combine(u.Local, @"Microsoft\Windows\UsrClass.dat");
+                        if (File.Exists(classes) && RegLoadKey(HKEY_USERS, MountPrefix + sid + "_Classes", classes) == 0) m.Classes = true;
+                        mounts[sid] = m;
+                        taken.Add(sid);
+                    }
             }
             return new Scope(taken);
         }
@@ -179,12 +208,28 @@ namespace Wisp
         {
             foreach (string s in subKeys)
             {
-                if (s == null || !s.StartsWith(MountPrefix, StringComparison.OrdinalIgnoreCase)) continue;
-                int end = s.IndexOf('\\');
-                string sid = (end > 0 ? s.Substring(0, end) : s).Substring(MountPrefix.Length);
-                if (sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase)) sid = sid.Substring(0, sid.Length - 8);
-                yield return sid;
+                string sid = SidOf(s);
+                if (sid != null) yield return sid;
             }
+        }
+
+        /// <summary>The SID of a HKU\WispUser_&lt;SID&gt;[_Classes]\… path; null for any other path.</summary>
+        public static string SidOf(string subKey)
+        {
+            if (subKey == null || !subKey.StartsWith(MountPrefix, StringComparison.OrdinalIgnoreCase)) return null;
+            int end = subKey.IndexOf('\\');
+            string sid = (end > 0 ? subKey.Substring(0, end) : subKey).Substring(MountPrefix.Length);
+            if (sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase)) sid = sid.Substring(0, sid.Length - 8);
+            return sid;
+        }
+
+        /// <summary>
+        /// The same key where the user's registry is now: WispUser_SID\… becomes SID\… once they have signed in.
+        /// </summary>
+        public static string Online(string subKey)
+        {
+            string sid = SidOf(subKey);
+            return sid == null ? subKey : subKey.Substring(MountPrefix.Length);
         }
 
         static void Release(IEnumerable<string> sids)
@@ -195,12 +240,12 @@ namespace Wisp
                     Mount m;
                     if (!mounts.TryGetValue(sid, out m) || --m.Count > 0) continue;
                     mounts.Remove(sid);
-                    if (m.Classes) Unload(MountPrefix + sid + "_Classes");
-                    Unload(MountPrefix + sid);
+                    if (m.Classes && !Unload(MountPrefix + sid + "_Classes")) stuck.Add(MountPrefix + sid + "_Classes");
+                    if (!Unload(MountPrefix + sid)) stuck.Add(MountPrefix + sid);
                 }
         }
 
-        static void ReleaseAll()
+        static void ReleaseAll(int tries)
         {
             try
             {
@@ -208,10 +253,12 @@ namespace Wisp
                 {
                     foreach (var m in mounts.Values.ToList())
                     {
-                        if (m.Classes) Unload(MountPrefix + m.Sid + "_Classes");
-                        Unload(MountPrefix + m.Sid);
+                        if (m.Classes) Unload(MountPrefix + m.Sid + "_Classes", tries);
+                        Unload(MountPrefix + m.Sid, tries);
                     }
                     mounts.Clear();
+                    foreach (string name in stuck.ToList()) Unload(name, 1);
+                    stuck.Clear();
                 }
             }
             catch { }

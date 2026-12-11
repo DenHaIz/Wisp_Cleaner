@@ -821,7 +821,11 @@ namespace Wisp
         Bitmap Scaled(Bitmap src, int size)
         {
             Bitmap b;
-            if (scaledIcons.TryGetValue(src, out b) && b.Width == size) return b;
+            if (scaledIcons.TryGetValue(src, out b))
+            {
+                if (b.Width == size) return b;
+                b.Dispose();   // the old zoom's copy
+            }
             b = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(b))
             {

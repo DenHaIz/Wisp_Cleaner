@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Security;
 using System.Security.Principal;
 using System.Text;
@@ -29,12 +30,30 @@ namespace Wisp
             get { return string.Equals(Path.GetFullPath(Settings.ExePath), Path.GetFullPath(InstalledExe), StringComparison.OrdinalIgnoreCase); }
         }
 
+        static byte[] selfImage;
+
+        /// <summary>
+        /// Keeps this exe's bytes as they were at start. The portable exe usually sits in a folder its user can write
+        /// to: copying it by path later could copy a file swapped in meanwhile into Program Files, where the task
+        /// runs it with administrator rights at every sign-in.
+        /// </summary>
+        public static void RememberSelf()
+        {
+            try { if (!RunningInstalled) selfImage = File.ReadAllBytes(Settings.ExePath); }
+            catch { }
+        }
+
         /// <summary>Copies this exe (and the settings) to Program Files unless it is already running from there.</summary>
         static void Install()
         {
             if (RunningInstalled) return;
+            if (selfImage == null) throw new InvalidOperationException(L.T("не удалось прочитать программу", "the program file could not be read"));
             Directory.CreateDirectory(InstallDir);
-            try { File.Copy(Settings.ExePath, InstalledExe, true); }
+            try
+            {
+                if (File.Exists(InstalledExe) && File.ReadAllBytes(InstalledExe).SequenceEqual(selfImage)) { CopySettings(); return; }
+                File.WriteAllBytes(InstalledExe, selfImage);
+            }
             catch (IOException)
             {
                 // The installed copy is running (in the tray): keep it, it is the same program.
@@ -70,7 +89,7 @@ namespace Wisp
         static void Create()
         {
             Install();
-            string user = WindowsIdentity.GetCurrent().Name;
+            string user = TaskUser();
             string xml =
                 "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n" +
                 "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\n" +
@@ -96,6 +115,40 @@ namespace Wisp
             finally
             {
                 try { File.Delete(tmp); } catch { }
+            }
+        }
+
+        /// <summary>
+        /// Whose sign-in starts the task. With Windows' administrator protection the elevated account is a hidden
+        /// one that never signs in: the task is the signed-in user's then. Otherwise this app's account (the same
+        /// person, or the administrator who typed their password at UAC — a standard user's task could not start an
+        /// exe that needs administrator rights).
+        /// </summary>
+        static string TaskUser()
+        {
+            if (AdminProtection && !string.IsNullOrEmpty(Secure.ShellSid))
+            {
+                try { return new SecurityIdentifier(Secure.ShellSid).Translate(typeof(NTAccount)).Value; }
+                catch { }
+            }
+            return WindowsIdentity.GetCurrent().Name;
+        }
+
+        /// <summary>Windows' administrator protection is on (elevation runs as a separate, system-managed account).</summary>
+        public static bool AdminProtection
+        {
+            get
+            {
+                try
+                {
+                    using (var b = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64))
+                    using (var k = b.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"))
+                    {
+                        object v = k != null ? k.GetValue("TypeOfAdminApprovalMode") : null;
+                        return v is int && (int)v == 2;
+                    }
+                }
+                catch { return false; }
             }
         }
 
@@ -127,20 +180,32 @@ namespace Wisp
             public string Output;
         }
 
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        static extern int GetOEMCP();
+
         static Result Run(string args)
         {
-            var psi = new ProcessStartInfo("schtasks.exe", args)
+            // Console tools write in the system's OEM code page (not the one of the user's format settings).
+            Encoding oem;
+            try { oem = Encoding.GetEncoding(GetOEMCP()); } catch { oem = Encoding.Default; }
+            var psi = new ProcessStartInfo(Secure.Tool("schtasks.exe"), args)
             {
                 UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage),
-                StandardErrorEncoding = Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage),
+                StandardOutputEncoding = oem, StandardErrorEncoding = oem,
             };
             using (var p = Process.Start(psi))
             {
-                string output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-                p.WaitForExit(15000);
-                return new Result { ExitCode = p.ExitCode, Output = output };
+                // Both streams read as they come: one filling up cannot block the other, and the time limit holds.
+                var sb = new StringBuilder();
+                p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
+                p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                bool exited = p.WaitForExit(15000);
+                if (exited) p.WaitForExit();
+                else { try { p.Kill(); } catch { } }
+                lock (sb) return new Result { ExitCode = exited ? p.ExitCode : -1, Output = exited ? sb.ToString() : "schtasks: timeout" };
             }
         }
     }

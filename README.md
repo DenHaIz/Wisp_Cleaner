@@ -10,7 +10,7 @@
 
 - **Очистка** — временные файлы и кэш всех пользователей, обновления, корзина. Одной кнопкой или по категориям.
 - **Автоочистка** — по расписанию или при нехватке места (по умолчанию выключена).
-- **Программы** — программы всех пользователей ПК, в том числе не вошедших в систему. Удаление классических и Store-приложений вместе с остатками. Принудительное удаление тех, что не удаляются, с проверкой результата; поиск программ, удалённых не до конца; чистка реестра.
+- **Программы** — всех пользователей ПК, в том числе не вошедших. Удаление классических и Store-приложений с остатками, принудительное удаление с проверкой результата, поиск программ, удалённых не до конца, чистка реестра.
 - **Браузеры** — кэш, cookie, история по профилям. Пароли и закладки не трогаются.
 - **Файлы** — большие файлы и дубликаты. Удаление только в Корзину.
 
@@ -24,7 +24,7 @@ Disk cleaner for Windows in a single portable `.exe`.
 
 - **Clean** — temp files and caches of all users, updates, Recycle Bin. One click or by category.
 - **Auto-clean** — on a schedule or when disk space runs low (off by default).
-- **Programs** — programs of every user of the PC, signed in or not. Uninstall desktop and Store apps, including leftovers. Force-remove the ones that won't uninstall, with the result checked; find programs removed only partly; registry clean-up.
+- **Programs** — of every user of the PC, signed in or not. Uninstall desktop and Store apps with leftovers, forced removal with the result checked, find programs removed only partly, registry clean-up.
 - **Browsers** — cache, cookies, history per profile. Passwords and bookmarks stay untouched.
 - **Files** — large files and duplicates. Deleted to the Recycle Bin only.
 

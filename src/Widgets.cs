@@ -710,6 +710,8 @@ namespace Wisp
                     {
                         float iy = (float)Math.Round(y + i * ItemH - (1 - ex) * S(10));
                         if (iy + ItemH < Math.Max(0, clip.Top) || iy > Math.Min(Height, clip.Bottom)) continue;
+                        // Text is drawn by GDI, which ignores the clip above: rows below the opening block are skipped.
+                        if (iy >= y + block) break;
                         PaintItem(g, grp.Items[i], iy, w, bg, ex);
                     }
                     g.Restore(state);
@@ -950,7 +952,7 @@ namespace Wisp
 
         float RingSize { get { return (Math.Min(Width, Height) - S(24)) * 0.84f; } }
         // Display frame time, so the arc moves the same amount every refresh (not when the paint happens to run).
-        readonly double born = Anim.Now;
+        double born = Anim.Now;
         float Sec { get { return (float)((Anim.FrameNow - born) / 1000); } }
 
         /// <summary>The ring grows with the window; its number and caption grow with it.</summary>
@@ -1084,6 +1086,17 @@ namespace Wisp
         /// <summary>Once per display frame while frames run: progress and number move by the frame's time.</summary>
         void Step()
         {
+            // Seconds kept as float lose precision after a day or so in the tray (steps instead of motion): while the
+            // arc is not travelling, the clock is moved back by whole loader cycles — 378 s is 180 cycles of 2.1 s,
+            // 126 turns at 120 deg/s and 115 turns of the 230 deg reach — so every phase stays where it was.
+            if (travel >= 1 && Sec > 3600)
+            {
+                const double shift = 378 * 9;
+                born += shift * 1000;
+                if (lastStep >= 0) lastStep -= (float)shift;
+                if (lastPhaseAt >= 0) lastPhaseAt -= shift;
+                if (velSec >= 0) velSec -= (float)shift;
+            }
             float now = Sec;
             float dt = lastStep < 0 ? 0 : Math.Max(0, Math.Min(0.1f, now - lastStep));
             lastStep = now;

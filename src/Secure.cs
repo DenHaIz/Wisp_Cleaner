@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
@@ -27,7 +28,8 @@ namespace Wisp
         struct BY_HANDLE_FILE_INFORMATION
         {
             public uint dwFileAttributes;
-            public long ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+            // FILETIME is two DWORDs (4-byte aligned), not a long.
+            public uint ftCreationLow, ftCreationHigh, ftLastAccessLow, ftLastAccessHigh, ftLastWriteLow, ftLastWriteHigh;
             public uint dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow;
         }
 
@@ -57,6 +59,12 @@ namespace Wisp
         {
             var sb = new StringBuilder(1024);
             uint n = GetFinalPathNameByHandle(h, sb, (uint)sb.Capacity, 0);
+            if (n >= sb.Capacity)
+            {
+                // A longer path: n is the size it needs.
+                sb = new StringBuilder((int)n + 1);
+                n = GetFinalPathNameByHandle(h, sb, (uint)sb.Capacity, 0);
+            }
             if (n == 0 || n >= sb.Capacity) return null;
             string p = sb.ToString();
             if (p.StartsWith(@"\\?\UNC\")) p = @"\\" + p.Substring(8);
@@ -108,7 +116,15 @@ namespace Wisp
                 // DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE (Windows 10 1809+)
                 uint flags = 0x1 | 0x2 | 0x10;
                 if (SetFileInformationByHandle(h, FileDispositionInfoEx, ref flags, 4)) return true;
-                // Older systems: clear read-only, then the classic disposition.
+                int exErr = Marshal.GetLastWin32Error();
+                if (exErr != 87 && exErr != 50 && exErr != 1)
+                {
+                    // Supported but refused — a running program's image, mostly; the attributes stay as they were.
+                    // A folder that is not empty (145) is not "in use".
+                    inUse = exErr != 145;
+                    return false;
+                }
+                // Older systems (no FileDispositionInfoEx): clear read-only, then the classic disposition.
                 if ((info.dwFileAttributes & 0x1) != 0)
                 {
                     var basic = new FILE_BASIC_INFO { FileAttributes = (info.dwFileAttributes & ~0x1u & ~0x4u & ~0x2u) | 0 };
@@ -134,6 +150,129 @@ namespace Wisp
                 return parent != null && parent.StartsWith(rootFinal, StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern uint GetFileAttributes(string path);
+
+        /// <summary>
+        /// True only when Windows says the file or folder is not there (ERROR_FILE_NOT_FOUND / PATH_NOT_FOUND).
+        /// "Access denied", a path too long or a driver refusing to tell is not "gone" — File.Exists would say it is.
+        /// </summary>
+        public static bool Gone(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return true;
+            string p = path.Length >= 240 && !path.StartsWith(@"\\") ? @"\\?\" + path : path;
+            if (GetFileAttributes(p) != 0xFFFFFFFF) return false;
+            int err = Marshal.GetLastWin32Error();
+            return err == 2 || err == 3;
+        }
+
+        // ---------- who may change a folder ----------
+
+        static readonly string[] trustedSids =
+        {
+            "S-1-5-18",            // SYSTEM
+            "S-1-5-32-544",        // Administrators
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",   // TrustedInstaller
+        };
+
+        static bool Trusted(IdentityReference id)
+        {
+            string sid = id == null ? "" : id.Value;
+            foreach (string t in trustedSids) if (sid == t) return true;
+            // The elevated account itself: another administrator typed in at UAC, or the system-managed
+            // account of Windows' administrator protection.
+            return IsElevated && string.Equals(sid, SelfSid, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>Someone other than administrators and the system owns the object or is granted one of these rights on it.</summary>
+        static bool OthersMay(string path, bool isDir, FileSystemRights rights)
+        {
+            FileSystemSecurity sec = isDir
+                ? (FileSystemSecurity)Directory.GetAccessControl(path, AccessControlSections.Access | AccessControlSections.Owner)
+                : File.GetAccessControl(path, AccessControlSections.Access | AccessControlSections.Owner);
+            if (!Trusted(sec.GetOwner(typeof(SecurityIdentifier)))) return true;   // an owner may rewrite the rights
+            rights |= FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+            foreach (FileSystemAccessRule r in sec.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            {
+                if (r.AccessControlType != AccessControlType.Allow) continue;
+                if ((r.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;   // meant for what is inside
+                if ((r.FileSystemRights & rights) != 0 && !Trusted(r.IdentityReference)) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Only administrators and the system can rename or replace the folders on the way to this path. A delete
+        /// queued for the restart is done by the system by path: if a user could swap a folder on the way for a
+        /// junction before then, the system would delete a file of their choosing. False when unsure.
+        /// </summary>
+        public static bool OnlyAdminsCanMove(string path)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(Path.GetFullPath(path).TrimEnd('\\'));
+                while (!string.IsNullOrEmpty(dir) && dir.Length > 3)
+                {
+                    string parent = Path.GetDirectoryName(dir);
+                    if (OthersMay(dir, true, FileSystemRights.Delete)) return false;
+                    if (parent != null && OthersMay(parent, true, FileSystemRights.DeleteSubdirectoriesAndFiles)) return false;
+                    dir = parent;
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Only administrators and the system can change this file and the folders above it up to root: a .reg
+        /// file imported as administrator must not be one a user could have rewritten. False when unsure.
+        /// </summary>
+        public static bool OnlyAdminsCanWrite(string file, string root)
+        {
+            try
+            {
+                const FileSystemRights write = FileSystemRights.WriteData | FileSystemRights.AppendData | FileSystemRights.Delete;
+                if (HasReparsePoint(file) || OthersMay(file, false, write)) return false;
+                string dir = Path.GetDirectoryName(Path.GetFullPath(file));
+                while (dir != null && FileOps.IsUnder(dir, root))
+                {
+                    if (OthersMay(dir, true, write | FileSystemRights.DeleteSubdirectoriesAndFiles)) return false;
+                    if (FileOps.SamePath(dir, root)) return true;
+                    dir = Path.GetDirectoryName(dir);
+                }
+                return false;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Only administrators and the system can change what is in this folder (no link, no one else's write rights).</summary>
+        public static bool OnlyAdminsCanChange(string dir)
+        {
+            try
+            {
+                return !HasReparsePoint(dir) && !OthersMay(dir, true, FileSystemRights.WriteData | FileSystemRights.AppendData |
+                                                                    FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Gives the folder rights of its own: administrators and the system change it, users only read. Registry
+        /// backups are imported as administrator later; next to a portable exe in Downloads anyone could edit them.
+        /// </summary>
+        public static void Harden(string dir)
+        {
+            if (!IsElevated) return;
+            var sec = new DirectorySecurity();
+            sec.SetAccessRuleProtection(true, false);
+            var inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+            foreach (string sid in new[] { "S-1-5-18", "S-1-5-32-544" })
+                sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid), FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
+            sec.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier("S-1-5-32-545"), FileSystemRights.ReadAndExecute, inherit, PropagationFlags.None, AccessControlType.Allow));
+            sec.SetOwner(new SecurityIdentifier("S-1-5-32-544"));
+            Directory.SetAccessControl(dir, sec);
         }
 
         /// <summary>True when the path or any folder above it is a junction or symbolic link.</summary>
@@ -183,6 +322,28 @@ namespace Wisp
         static extern bool CreateProcessWithTokenW(IntPtr token, int logonFlags, string app, StringBuilder cmd, int flags,
             IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
 
+        /// <summary>
+        /// Full path of a Windows tool or a bare program name from an uninstall command ("MsiExec.exe",
+        /// "rundll32"). A bare name would be looked up in this exe's own folder first — usually Downloads,
+        /// where a planted reg.exe or powershell.exe would then run as administrator.
+        /// </summary>
+        public static string Tool(string name)
+        {
+            if (string.IsNullOrEmpty(name) || Path.IsPathRooted(name) || name.IndexOfAny(new[] { '\\', '/' }) >= 0) return name;
+            string sys = Environment.SystemDirectory, win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            foreach (string dir in new[] { sys, win, Path.Combine(sys, @"WindowsPowerShell\v1.0") })
+                foreach (string n in Path.HasExtension(name) ? new[] { name } : new[] { name + ".exe", name })
+                {
+                    try
+                    {
+                        string p = Path.Combine(dir, n);
+                        if (File.Exists(p)) return p;
+                    }
+                    catch { }
+                }
+            return name;
+        }
+
         public static bool IsElevated
         {
             get
@@ -199,6 +360,7 @@ namespace Wisp
         /// </summary>
         public static IntPtr StartAsUser(string exe, string args, bool wantHandle)
         {
+            exe = Tool(exe);
             if (!IsElevated)
             {
                 var p = Process.Start(new ProcessStartInfo(exe, args) { UseShellExecute = false });
@@ -209,20 +371,29 @@ namespace Wisp
             if (shell == IntPtr.Zero) throw new InvalidOperationException(L.T("Проводник Windows не запущен", "Windows Explorer is not running"));
             int pid;
             GetWindowThreadProcessId(shell, out pid);
-            IntPtr proc = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
-            if (proc == IntPtr.Zero) throw new Win32Exception();
-            IntPtr token = IntPtr.Zero, primary = IntPtr.Zero;
+            string dir = Path.IsPathRooted(exe) ? Path.GetDirectoryName(exe) : null;
+            IntPtr proc, token = IntPtr.Zero, primary = IntPtr.Zero;
+            // Explorer of another account (administrator protection's own account, or another administrator typed in
+            // at UAC): opening it may need the debug privilege, and its token may still refuse — then Task Scheduler
+            // starts the program in that user's session instead.
+            using (Privileges("SeDebugPrivilege"))
+                proc = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
             try
             {
-                if (!OpenProcessToken(proc, 0x0002 /* TOKEN_DUPLICATE */, out token)) throw new Win32Exception();
-                // TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID
-                if (!DuplicateTokenEx(token, 0x0008 | 0x0001 | 0x0002 | 0x0080 | 0x0100, IntPtr.Zero, 2, 1, out primary)) throw new Win32Exception();
+                if (proc == IntPtr.Zero || !OpenProcessToken(proc, 0x0002 /* TOKEN_DUPLICATE */, out token) ||
+                    // TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID
+                    !DuplicateTokenEx(token, 0x0008 | 0x0001 | 0x0002 | 0x0080 | 0x0100, IntPtr.Zero, 2, 1, out primary))
+                    return StartThroughTask(exe, args, dir, wantHandle, new Win32Exception());
                 var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)) };
                 PROCESS_INFORMATION pi;
                 var cmd = new StringBuilder("\"" + exe + "\"" + (string.IsNullOrEmpty(args) ? "" : " " + args));
-                string dir = Path.IsPathRooted(exe) ? Path.GetDirectoryName(exe) : null;
                 if (!CreateProcessWithTokenW(primary, 0, null, cmd, 0, IntPtr.Zero, dir, ref si, out pi))
-                    throw new Win32Exception();
+                {
+                    var err = new Win32Exception();
+                    // 2/3: no such program; 740: it needs administrator rights — the task would fail the same way.
+                    if (err.NativeErrorCode == 2 || err.NativeErrorCode == 3 || err.NativeErrorCode == 740) throw err;
+                    return StartThroughTask(exe, args, dir, wantHandle, err);
+                }
                 CloseHandle(pi.hThread);
                 if (wantHandle) return pi.hProcess;
                 CloseHandle(pi.hProcess);
@@ -232,7 +403,86 @@ namespace Wisp
             {
                 if (primary != IntPtr.Zero) CloseHandle(primary);
                 if (token != IntPtr.Zero) CloseHandle(token);
-                CloseHandle(proc);
+                if (proc != IntPtr.Zero) CloseHandle(proc);
+            }
+        }
+
+        static IntPtr StartThroughTask(string exe, string args, string dir, bool wantHandle, Exception first)
+        {
+            string sid = ShellSid;
+            if (string.IsNullOrEmpty(sid)) throw first;
+            int pid = TaskScheduler.RunAsUser(sid, exe, args, dir);
+            if (pid == 0) throw new InvalidOperationException(L.T("программа не запустилась от имени пользователя", "the program did not start as the user"));
+            return wantHandle ? OpenProcess(0x00100000 /* SYNCHRONIZE */ | 0x1000, false, pid) : IntPtr.Zero;
+        }
+
+        // ---------- privileges ----------
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct LUID { public uint Low; public int High; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct TOKEN_PRIVILEGES { public uint Count; public LUID Luid; public uint Attributes; }
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        static extern bool LookupPrivilegeValue(string system, string name, out LUID luid);
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES state, uint length, ref TOKEN_PRIVILEGES previous, out uint returned);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr GetCurrentProcess();
+
+        static readonly object privilegeLock = new object();
+
+        /// <summary>
+        /// Turns these privileges on until the result is disposed, then back to how they were. They are never left
+        /// on: with SeRestorePrivilege on, deleting with backup semantics would ignore every file's rights.
+        /// </summary>
+        public static IDisposable Privileges(params string[] names)
+        {
+            var undo = new List<TOKEN_PRIVILEGES>();
+            IntPtr token;
+            if (!IsElevated || !OpenProcessToken(GetCurrentProcess(), 0x0020 | 0x0008 /* ADJUST_PRIVILEGES | QUERY */, out token))
+                return new Undo(null);
+            System.Threading.Monitor.Enter(privilegeLock);
+            foreach (string name in names)
+            {
+                var tp = new TOKEN_PRIVILEGES { Count = 1, Attributes = 0x2 /* SE_PRIVILEGE_ENABLED */ };
+                if (!LookupPrivilegeValue(null, name, out tp.Luid)) continue;
+                var prev = new TOKEN_PRIVILEGES();
+                uint size;
+                // previous.Count is 0 when nothing changed (already on, or not held at all).
+                if (AdjustTokenPrivileges(token, false, ref tp, (uint)Marshal.SizeOf(typeof(TOKEN_PRIVILEGES)), ref prev, out size) && prev.Count == 1)
+                    undo.Add(prev);
+            }
+            return new Undo(() =>
+            {
+                try
+                {
+                    foreach (var p in undo)
+                    {
+                        var back = p;
+                        var ignored = new TOKEN_PRIVILEGES();
+                        uint size;
+                        AdjustTokenPrivileges(token, false, ref back, (uint)Marshal.SizeOf(typeof(TOKEN_PRIVILEGES)), ref ignored, out size);
+                    }
+                }
+                finally
+                {
+                    CloseHandle(token);
+                    System.Threading.Monitor.Exit(privilegeLock);
+                }
+            });
+        }
+
+        class Undo : IDisposable
+        {
+            Action action;
+            public Undo(Action a) { action = a; }
+            public void Dispose()
+            {
+                var a = action;
+                action = null;
+                if (a != null) a();
             }
         }
 
@@ -276,12 +526,47 @@ namespace Wisp
                 {
                     int pid;
                     IntPtr shell = GetShellWindow();
-                    if (shell != IntPtr.Zero && GetWindowThreadProcessId(shell, out pid) != 0) shellSid = OwnerSid(pid);
+                    if (shell != IntPtr.Zero && GetWindowThreadProcessId(shell, out pid) != 0)
+                    {
+                        using (Privileges("SeDebugPrivilege")) shellSid = OwnerSid(pid);
+                        // Another account's Explorer may not let its token be read: ask who is signed in to its session.
+                        int session;
+                        if (shellSid == null && ProcessIdToSessionId(pid, out session)) shellSid = SessionUserSid(session);
+                    }
                     // Explorer not running (yet): ask again next time instead of remembering "nobody".
                     shellKnown = shellSid != null;
                 }
                 return shellSid;
             }
+        }
+
+        [DllImport("kernel32.dll")]
+        static extern bool ProcessIdToSessionId(int pid, out int session);
+        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool WTSQuerySessionInformation(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+        [DllImport("wtsapi32.dll")]
+        static extern void WTSFreeMemory(IntPtr memory);
+
+        static string SessionText(int session, int infoClass)
+        {
+            IntPtr buf;
+            int bytes;
+            if (!WTSQuerySessionInformation(IntPtr.Zero, session, infoClass, out buf, out bytes) || buf == IntPtr.Zero) return null;
+            try { return Marshal.PtrToStringUni(buf); }
+            finally { WTSFreeMemory(buf); }
+        }
+
+        /// <summary>SID of the user signed in to a Windows session; null when it cannot be told.</summary>
+        static string SessionUserSid(int session)
+        {
+            try
+            {
+                string user = SessionText(session, 5 /* WTSUserName */), domain = SessionText(session, 7 /* WTSDomainName */);
+                if (string.IsNullOrEmpty(user)) return null;
+                var account = string.IsNullOrEmpty(domain) ? new NTAccount(user) : new NTAccount(domain, user);
+                return account.Translate(typeof(SecurityIdentifier)).Value;
+            }
+            catch { return null; }
         }
 
         /// <summary>SID of the account a process runs as; null when it cannot be read.</summary>
@@ -323,6 +608,8 @@ namespace Wisp
         /// <summary>Schedules a locked file or an empty folder for deletion at the next restart (administrator only).</summary>
         public static bool DeleteOnReboot(string path)
         {
+            // The system deletes it by path at the restart: only where no user can swap a folder on the way.
+            if (!OnlyAdminsCanMove(path)) return false;
             return MoveFileEx(path, null, 0x4 /* MOVEFILE_DELAY_UNTIL_REBOOT */);
         }
 
@@ -396,9 +683,15 @@ namespace Wisp
                 uint needed, count = 0, reasons = 0;
                 int rc = RmGetList(session, out needed, ref count, null, ref reasons);
                 if (rc != 234 /* ERROR_MORE_DATA */ || needed == 0) return result;
-                var info = new RM_PROCESS_INFO[needed];
-                count = needed;
-                if (RmGetList(session, out needed, ref count, info, ref reasons) != 0) return result;
+                RM_PROCESS_INFO[] info = null;
+                // Someone may open the file between the two calls: ask again with the new size.
+                for (int attempt = 0; attempt < 5 && rc == 234; attempt++)
+                {
+                    info = new RM_PROCESS_INFO[needed + 2];
+                    count = (uint)info.Length;
+                    rc = RmGetList(session, out needed, ref count, info, ref reasons);
+                }
+                if (rc != 0) return result;
                 for (int i = 0; i < count; i++)
                 {
                     string name = null;

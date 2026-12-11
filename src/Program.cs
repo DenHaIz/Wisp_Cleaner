@@ -41,7 +41,10 @@ namespace Wisp
             if (clean)
             {
                 var r = Cleaner.RunUnattended();
-                History.Add(HistoryKind.Auto, r.Freed, string.Join(", ", r.Items));
+                if (r.Freed > 0) History.Add(HistoryKind.Auto, r.Freed, string.Join(", ", r.Items));
+                // Counts as the last auto-clean, so the tray does not clean again right after.
+                Settings.LastAuto = DateTime.Now;
+                Settings.Save();
                 return 0;
             }
 
@@ -63,6 +66,7 @@ namespace Wisp
                 float scale;
                 using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96f;
                 Theme.Init(scale);
+                Autostart.RememberSelf();
                 Settings.Saved = () => { if (Settings.Autostart) Autostart.CopySettings(); };
                 if (Settings.Autostart) new Thread(Autostart.Refresh) { IsBackground = true }.Start();
 

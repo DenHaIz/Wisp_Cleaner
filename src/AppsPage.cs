@@ -199,12 +199,16 @@ namespace Wisp
             {
                 var win32 = new List<InstalledApp>();
                 // Signed-out users' registry is loaded once for both reads.
-                using (UserHives.LoadAll())
+                try
                 {
-                    try { win32 = Win32Apps.Load(); } catch { }
-                    // Programs removed not completely (no entry, but still on the disk) are listed with the rest.
-                    try { win32.AddRange(OrphanApps.Find(win32)); } catch { }
+                    using (UserHives.LoadAll())
+                    {
+                        try { win32 = Win32Apps.Load(); } catch { }
+                        // Programs removed not completely (no entry, but still on the disk) are listed with the rest.
+                        try { win32.AddRange(OrphanApps.Find(win32)); } catch { }
+                    }
                 }
+                catch { }
                 var newIcons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
                 foreach (var a in win32)
                 {
@@ -224,15 +228,20 @@ namespace Wisp
                 foreach (var a in store)
                 {
                     if (a.Icon == null || known.Contains(a.Icon) || storeIcons.ContainsKey(a.Icon)) continue;
-                    var bmp = StoreApps.LoadLogo(a.Icon);
-                    if (bmp != null) storeIcons[a.Icon] = bmp;
+                    try
+                    {
+                        var bmp = StoreApps.LoadLogo(a.Icon);
+                        if (bmp != null) storeIcons[a.Icon] = bmp;
+                    }
+                    catch { }
                 }
                 Post(() => ApplyData(store, storeIcons, AppKind.Store));
 
                 // Sizes that the registry does not report: measure the install folder.
                 foreach (var a in win32.Concat(store))
                 {
-                    if (a.Size >= 0 || a.InstallLocation.Length == 0) continue;
+                    // A folder such as C:\ or Program Files itself says nothing about one program's size.
+                    if (a.Size >= 0 || a.InstallLocation.Length == 0 || !FileOps.IsSafeRoot(a.InstallLocation)) continue;
                     long size = 0;
                     try { size = FileOps.DirSize(a.InstallLocation); } catch { }
                     if (size <= 0) continue;
@@ -349,8 +358,9 @@ namespace Wisp
             var sel = Checked();
             string text = sel.Count > 0 ? L.T("Удалить выбранные", "Remove selected") + " (" + sel.Count + ")" : L.T("Удалить выбранные", "Remove selected");
             if (btnUninstall.Text != text) SetButton(btnUninstall, text);
-            btnUninstall.Enabled = sel.Count > 0 && !uninstalling;
-            btnForce.Enabled = sel.Any(a => a.Kind == AppKind.Win32) && !uninstalling;
+            // Not while the list is being read again: rows read before a removal would bring the program back.
+            btnUninstall.Enabled = sel.Count > 0 && !uninstalling && !loading;
+            btnForce.Enabled = sel.Any(a => a.Kind == AppKind.Win32) && !uninstalling && !loading;
             btnClear.Enabled = sel.Count > 0 && !uninstalling;
             btnRefresh.Enabled = !loading && !storeLoading && !uninstalling;
             btnRegistry.Enabled = !uninstalling;
@@ -405,7 +415,7 @@ namespace Wisp
         {
             string dir = FolderOf(a);
             if (dir == null) return;
-            try { System.Diagnostics.Process.Start("explorer.exe", "\"" + dir + "\""); }
+            try { System.Diagnostics.Process.Start(Secure.Tool("explorer.exe"), "\"" + dir + "\""); }
             catch { }
         }
 
@@ -432,12 +442,14 @@ namespace Wisp
             miRegistry = item("\uE90F", false, (s, e) =>
             {
                 var a = FocusedApp();
+                if (a == null) return;
                 try { Reg.ShowInRegedit(a.Hive, a.View, a.KeyPath + "\\" + a.KeyName); }
                 catch (Exception ex) { Host.ShowToast(ex.Message, ToastKind.Error); }
             });
             miSearch = item("\uE721", false, (s, e) =>
             {
                 var a = FocusedApp();
+                if (a == null) return;
                 string q = a.Name + (a.Publisher.Length > 0 && a.Name.IndexOf(a.Publisher, StringComparison.OrdinalIgnoreCase) < 0 ? " " + a.Publisher : "");
                 // Opened by the signed-in user's Explorer, so the browser does not get administrator rights.
                 try { Secure.StartAsUser("explorer.exe", "\"https://www.google.com/search?q=" + Uri.EscapeDataString(q) + "\"", false); }
@@ -505,7 +517,8 @@ namespace Wisp
 
         void DoUninstall(List<InstalledApp> queue)
         {
-            if (queue.Count == 0 || uninstalling) return;
+            if (queue.Count == 0 || uninstalling || loading) return;
+            if (storeLoading && queue.Any(a => a.Kind == AppKind.Store)) return;
             var runnable = queue.Where(a => a.CanRunUninstaller).ToList();
             int quiet = runnable.Count(a => a.CanQuiet);
             string msg = queue.Count == 1
@@ -535,35 +548,57 @@ namespace Wisp
             {
                 var removed = new List<InstalledApp>();
                 var failed = new List<InstalledApp>();
-                foreach (var a in queue)
-                {
-                    if (stopRequested) break;
-                    var app = a;
-                    Post(() => { app.StatusText = L.T("Удаление…", "Removing…"); UpdateRow(app); });
-                    bool ok;
-                    try { ok = app.Kind == AppKind.Store ? StoreApps.Uninstall(app) : Win32Apps.Uninstall(app, () => stopRequested); }
-                    catch { ok = false; }
-                    if (ok) removed.Add(app); else failed.Add(app);
-                    Post(() => AfterOne(app, ok));
-                }
-                // Leftovers are looked for only after the uninstallers are done with their files.
+                var unfinished = new List<InstalledApp>();   // the uninstaller still runs (stopped or timed out): neither removed nor failed
                 var leftovers = new List<Leftover>();
-                var keep = Keep.From(all.Where(x => !removed.Contains(x) && x.Kind == AppKind.Win32));
-                using (UserHives.LoadAll())
-                    foreach (var a in removed)
+                try
+                {
+                    foreach (var a in queue)
                     {
-                        try { leftovers.AddRange(Leftovers.Find(a, keep)); } catch { }
+                        if (stopRequested) break;
+                        var app = a;
+                        Post(() => { app.StatusText = L.T("Удаление…", "Removing…"); UpdateRow(app); });
+                        UninstallOutcome outcome;
+                        string reason = null;
+                        try
+                        {
+                            outcome = app.Kind == AppKind.Store
+                                ? (StoreApps.Uninstall(app) ? UninstallOutcome.Removed : UninstallOutcome.Failed)
+                                : Win32Apps.Uninstall(app, () => stopRequested, out reason);
+                        }
+                        catch (Exception ex) { outcome = UninstallOutcome.Failed; reason = ex.Message; }
+                        if (outcome == UninstallOutcome.Removed) removed.Add(app);
+                        else if (outcome == UninstallOutcome.StillRunning) unfinished.Add(app);
+                        else failed.Add(app);
+                        var o = outcome;
+                        string why = reason;
+                        Post(() => AfterOne(app, o, why));
                     }
+                    // Leftovers are looked for only after the uninstallers are done with their files.
+                    var keep = Keep.From(all.Where(x => !removed.Contains(x) && x.Kind == AppKind.Win32));
+                    using (UserHives.LoadAll())
+                        foreach (var a in removed)
+                        {
+                            try { leftovers.AddRange(Leftovers.Find(a, keep)); } catch { }
+                        }
+                }
+                catch { }
                 Post(() => QueueDone(queue, removed, failed, leftovers));
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.STA);
             th.Start();
         }
 
-        void AfterOne(InstalledApp a, bool ok)
+        void AfterOne(InstalledApp a, UninstallOutcome outcome, string reason)
         {
             var row = RowOf(a);
-            if (ok)
+            if (outcome == UninstallOutcome.StillRunning)
+            {
+                // Stopped, or the uninstaller is still open: it is not known yet whether it went.
+                a.StatusText = L.T("Деинсталлятор ещё работает — обновите список, когда он закончит", "The uninstaller is still running — refresh the list when it finishes");
+                UpdateRow(a);
+                return;
+            }
+            if (outcome == UninstallOutcome.Removed)
             {
                 a.Checked = false;
                 apps.Remove(a);
@@ -572,7 +607,7 @@ namespace Wisp
             else
             {
                 a.Failed = true;
-                a.StatusText = L.T("Не удалено", "Not removed");
+                a.StatusText = L.T("Не удалено", "Not removed") + (string.IsNullOrEmpty(reason) ? "" : ": " + reason);
                 UpdateRow(a);
                 if (row != null) lv.Flash(new[] { row }, Theme.Current.Danger);
             }
@@ -595,7 +630,10 @@ namespace Wisp
             if (removed.Count > 0 || failed.Count > 0)
             {
                 string text = removed.Count == 1 ? L.Quote(removed[0].Name) + L.T(" удалена", " removed") : L.T("Удалено программ: ", "Programs removed: ") + removed.Count;
-                if (failed.Count > 0) text += L.T(" · не удалось: ", " · failed: ") + failed.Count;
+                if (failed.Count > 0)
+                    text += failed.Count == 1 && !string.IsNullOrEmpty(failed[0].StatusText)
+                        ? " · " + L.Quote(failed[0].Name) + ": " + failed[0].StatusText
+                        : L.T(" · не удалось: ", " · failed: ") + failed.Count;
                 Host.ShowToast(text, failed.Count > 0 ? (removed.Count > 0 ? ToastKind.Info : ToastKind.Error) : ToastKind.Success);
             }
 
@@ -620,7 +658,7 @@ namespace Wisp
 
         void DoForce(List<InstalledApp> targets)
         {
-            if (uninstalling) return;
+            if (uninstalling || loading) return;
             var list = targets.Where(a => a.Kind == AppKind.Win32).ToList();
             if (list.Count == 0)
             {
@@ -691,7 +729,7 @@ namespace Wisp
                         var gone = forced.Where(a => !a.StillInstalled()).ToList();
                         Post(() =>
                         {
-                            foreach (var a in gone) AfterOne(a, true);
+                            foreach (var a in gone) AfterOne(a, UninstallOutcome.Removed, null);
                             RemovalDone();
                         });
                     }) { IsBackground = true };
@@ -772,7 +810,7 @@ namespace Wisp
                     if (r.Errors.Count > 0) Host.ShowToast(L.T("Не удалось убрать запись: ", "Could not remove the entry: ") + r.Errors[0], ToastKind.Error);
                     else
                     {
-                        AfterOne(a, true);
+                        AfterOne(a, UninstallOutcome.Removed, null);
                         Host.ShowToast(L.Quote(a.Name) + L.T(" убрана из списка", " removed from the list"), ToastKind.Success);
                     }
                     RemovalDone();

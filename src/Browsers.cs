@@ -32,12 +32,26 @@ namespace Wisp
                 foreach (var p in System.Diagnostics.Process.GetProcessesByName(Process))
                 {
                     string owner = Secure.OwnerSid(p.Id);
-                    if (owner != null && string.Equals(owner, User.Sid, StringComparison.OrdinalIgnoreCase)) list.Add(p);
+                    if (owner != null && string.Equals(owner, User.Sid, StringComparison.OrdinalIgnoreCase) && Ours(Secure.ImagePath(p.Id))) list.Add(p);
                     else p.Dispose();
                 }
             }
             catch { }
             return list;
+        }
+
+        /// <summary>
+        /// The process image is this browser's: Yandex runs as a plain "browser.exe" (so may anything else), Opera and
+        /// Opera GX are both "opera.exe". An image path that cannot be read counts as this browser's.
+        /// </summary>
+        bool Ours(string image)
+        {
+            if (string.IsNullOrEmpty(image)) return true;
+            bool gx = image.IndexOf(@"\Opera GX", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (Id.StartsWith("operagx", StringComparison.OrdinalIgnoreCase)) return gx;
+            if (Id.StartsWith("opera", StringComparison.OrdinalIgnoreCase)) return !gx;
+            if (Id.StartsWith("yandex", StringComparison.OrdinalIgnoreCase)) return image.IndexOf(@"\Yandex", StringComparison.OrdinalIgnoreCase) >= 0;
+            return true;
         }
 
         public bool IsRunning
@@ -245,7 +259,10 @@ namespace Wisp
                     string rel = path.Replace('/', '\\');
                     string dir = relative ? Path.Combine(root, rel) : rel;
                     string cache = relative ? Path.Combine(b.LocalData, rel) : dir;
-                    if (Directory.Exists(dir))
+                    // profiles.ini is the user's own file: a profile elsewhere than in their own folder could point the
+                    // administrator's cleaning at any folder of the PC.
+                    bool own = !rel.Contains("..") && FileOps.IsUnder(dir, user.Dir) && FileOps.IsUnder(cache, user.Dir);
+                    if (own && Directory.Exists(dir))
                         b.Profiles.Add(new BrowserProfile { Browser = b, Dir = dir, CacheDir = cache, Name = name ?? Path.GetFileName(dir) });
                 }
                 name = path = null;

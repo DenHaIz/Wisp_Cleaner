@@ -115,7 +115,7 @@ namespace Wisp
         {
             // A quote in a key name would break reg.exe's command line: such a key is never exported (nor deleted).
             if (sub.IndexOf('"') >= 0 || file.IndexOf('"') >= 0) return false;
-            var psi = new ProcessStartInfo("reg.exe", "export \"" + Short(hive) + "\\" + sub + "\" \"" + file + "\" /y" +
+            var psi = new ProcessStartInfo(Secure.Tool("reg.exe"), "export \"" + Short(hive) + "\\" + sub + "\" \"" + file + "\" /y" +
                 (view == RegistryView.Registry32 ? " /reg:32" : " /reg:64"))
             { UseShellExecute = false, CreateNoWindow = true };
             using (var p = Process.Start(psi))
@@ -138,7 +138,7 @@ namespace Wisp
                     : (System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ru" ? "Компьютер" : "Computer");
                 k.SetValue("LastKey", computer + "\\" + Long(hive) + "\\" + Real(hive, view, sub));
             }
-            Process.Start(new ProcessStartInfo("regedit.exe", "-m") { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(Secure.Tool("regedit.exe"), "-m") { UseShellExecute = true });
         }
     }
 
@@ -187,7 +187,7 @@ namespace Wisp
         /// </summary>
         public static bool IsMissing(string command, bool view32 = false, string sid = null)
         {
-            return IsMissingPath(ExePath(command, sid), view32);
+            return IsMissingPath(ExePath(command, sid), view32, sid);
         }
 
         /// <summary>Gone for sure: Windows says "not found" (access denied, too long and the like are "cannot tell").</summary>
@@ -201,6 +201,8 @@ namespace Wisp
         public static bool IsMissingPath(string p, bool view32 = false, string sid = null)
         {
             if (string.IsNullOrEmpty(p)) return false;
+            // A user's Software key is shared by 32- and 64-bit programs: both places are looked at.
+            if (sid != null) view32 = true;
             try
             {
                 p = UserProfiles.Expand(p.Trim().Trim('"'), sid);
@@ -283,11 +285,18 @@ namespace Wisp
                 ForEachSubKey(src, (name, k) =>
                 {
                     string display = Reg.Str(k, "DisplayName");
-                    if (display.Length == 0 || Reg.Str(k, "SystemComponent") == "1" || Reg.Str(k, "WindowsInstaller") == "1") return;
+                    // SystemComponent and WindowsInstaller are DWORDs (Reg.Str reads strings only).
+                    if (display.Length == 0 || Flag(k, "SystemComponent") || Flag(k, "WindowsInstaller")) return;
+                    // A Burn bundle (Visual C++, .NET runtimes) whose package cache was purged still has its runtime
+                    // installed: a missing uninstaller says nothing about it.
+                    if (Reg.Str(k, "BundleCachePath").Length > 0 || Reg.Str(k, "BundleProviderKey").Length > 0 || Reg.Str(k, "BundleUpgradeCode").Length > 0) return;
                     string cmd = Reg.Str(k, "UninstallString");
                     if (cmd.Length == 0) cmd = Reg.Str(k, "QuietUninstallString");
                     string loc = Reg.Str(k, "InstallLocation").Trim('"');
                     if (!PathCheck.IsMissing(cmd, src.Is32, src.Sid) || (loc.Length > 0 && !PathCheck.IsMissingPath(loc, src.Is32, src.Sid))) return;
+                    // Without a folder to look at, the program's icon must be gone too.
+                    string icon = Reg.Str(k, "DisplayIcon");
+                    if (loc.Length == 0 && icon.Length > 0 && !PathCheck.IsMissing(icon, src.Is32, src.Sid)) return;
                     add(Key(src, src.Sub + "\\" + name, Leftover.R("Программа удалена, запись осталась", "Program gone, entry left"), display + " — " + PathCheck.ExePath(cmd, src.Sid)));
                 });
             }
@@ -351,6 +360,17 @@ namespace Wisp
                 });
             }
             return found;
+        }
+
+        /// <summary>A DWORD flag (or a "1" string) set to 1.</summary>
+        static bool Flag(RegistryKey k, string name)
+        {
+            try
+            {
+                object v = k.GetValue(name);
+                return v is int ? (int)v == 1 : v is string && ((string)v).Trim() == "1";
+            }
+            catch { return false; }
         }
 
         static RegistryKey SafeOpen(RegSource src)

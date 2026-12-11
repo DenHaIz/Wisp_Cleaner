@@ -332,7 +332,7 @@ namespace Wisp
                         if (CameBack()) { hidden = false; next = Stopwatch.GetTimestamp(); break; }
                     }
                     Interlocked.Exchange(ref frameStamp, next);
-                    if (Interlocked.CompareExchange(ref posted, 1, 0) == 0) ui.Post(OnFrame, null);
+                    if (Interlocked.CompareExchange(ref posted, 1, 0) == 0 && !PostFrame()) return;
                     // Back at the display rate the next frame is placed from the vblank again.
                     next = 0;
                     continue;
@@ -355,9 +355,20 @@ namespace Wisp
                 FramePeriod = period / TicksPerMs;
                 WaitUntil(next);
                 Interlocked.Exchange(ref frameStamp, next);
-                if (Interlocked.CompareExchange(ref posted, 1, 0) == 0) ui.Post(OnFrame, null);
+                if (Interlocked.CompareExchange(ref posted, 1, 0) == 0 && !PostFrame()) return;
                 next += period;
             }
+        }
+
+        /// <summary>Hands a frame to the UI thread; false once that thread's message loop is gone (the app is closing).</summary>
+        static bool PostFrame()
+        {
+            try
+            {
+                ui.Post(OnFrame, null);
+                return true;
+            }
+            catch (InvalidOperationException) { return false; }   // ObjectDisposedException included
         }
 
         static void WaitUntil(long stamp)

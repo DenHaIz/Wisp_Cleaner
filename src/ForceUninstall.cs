@@ -545,20 +545,25 @@ namespace Wisp
                     object folder = folders.Pop();
                     try
                     {
-                        object tasks = Call(folder, "GetTasks", 1 /* TASK_ENUM_HIDDEN */);
-                        int n = (int)Get(tasks, "Count");
-                        for (int i = 1; i <= n; i++)
+                        // A folder whose tasks cannot be read does not hide its subfolders.
+                        try
                         {
-                            object task = null;
-                            try
+                            object tasks = Call(folder, "GetTasks", 1 /* TASK_ENUM_HIDDEN */);
+                            int n = (int)Get(tasks, "Count");
+                            for (int i = 1; i <= n; i++)
                             {
-                                task = Get(tasks, "Item", i);
-                                each((string)Get(task, "Path"), (string)Get(task, "Xml"));
+                                object task = null;
+                                try
+                                {
+                                    task = Get(tasks, "Item", i);
+                                    each((string)Get(task, "Path"), (string)Get(task, "Xml"));
+                                }
+                                catch { }
+                                finally { if (task != null) Marshal.ReleaseComObject(task); }
                             }
-                            catch { }
-                            finally { if (task != null) Marshal.ReleaseComObject(task); }
+                            Marshal.ReleaseComObject(tasks);
                         }
-                        Marshal.ReleaseComObject(tasks);
+                        catch { }
                         object subs = Call(folder, "GetFolders", 0);
                         int m = (int)Get(subs, "Count");
                         for (int i = 1; i <= m; i++) folders.Push(Get(subs, "Item", i));
@@ -570,6 +575,115 @@ namespace Wisp
             }
             catch { }
             finally { if (svc != null) Marshal.ReleaseComObject(svc); }
+        }
+
+        /// <summary>
+        /// Whether the task is there: false only when Task Scheduler says "not found"; any other failure (access
+        /// denied, the service busy) is "still there", so a task that could not be read is never counted as removed.
+        /// </summary>
+        public static bool Exists(string path, out string error)
+        {
+            error = null;
+            object svc = null, folder = null, task = null;
+            try
+            {
+                svc = Connect();
+                if (svc == null) { error = "Task Scheduler"; return true; }
+                folder = Call(svc, "GetFolder", "\\");
+                task = Call(folder, "GetTask", path);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // .NET turns 0x80070002 / 0x80070003 into FileNotFound / DirectoryNotFound exceptions: the HRESULT tells.
+                var inner = ex is TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex;
+                int hr = Marshal.GetHRForException(inner);
+                if (hr == unchecked((int)0x80070002) || hr == unchecked((int)0x80070003)) return false;   // file / path not found
+                error = inner.Message;
+                return true;
+            }
+            finally
+            {
+                foreach (var o in new[] { task, folder, svc }) if (o != null) Marshal.ReleaseComObject(o);
+            }
+        }
+
+        /// <summary>
+        /// Starts a program in the session of a signed-in user, as that user with their normal rights, through a
+        /// one-time task (Task Scheduler can do this without their password). Used when the user's token cannot be
+        /// taken from Explorer: Windows' administrator protection, or another administrator typed in at UAC.
+        /// Returns the program's process ID (0 if it did not start); the task is deleted once the program ends.
+        /// </summary>
+        public static int RunAsUser(string sid, string exe, string args, string dir)
+        {
+            string name = "Wisp Cleaner run " + Guid.NewGuid().ToString("N");
+            string xml =
+                "<?xml version=\"1.0\" encoding=\"UTF-16\"?>" +
+                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+                "<Principals><Principal id=\"U\"><UserId>" + System.Security.SecurityElement.Escape(sid) + "</UserId>" +
+                "<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>" +
+                "<Settings><MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><AllowStartOnDemand>true</AllowStartOnDemand>" +
+                "<Priority>5</Priority></Settings>" +
+                "<Actions Context=\"U\"><Exec><Command>" + System.Security.SecurityElement.Escape(exe) + "</Command>" +
+                (string.IsNullOrEmpty(args) ? "" : "<Arguments>" + System.Security.SecurityElement.Escape(args) + "</Arguments>") +
+                (string.IsNullOrEmpty(dir) ? "" : "<WorkingDirectory>" + System.Security.SecurityElement.Escape(dir) + "</WorkingDirectory>") +
+                "</Exec></Actions></Task>";
+            object svc = null, folder = null, task = null, run = null;
+            try
+            {
+                svc = Connect();
+                if (svc == null) throw new InvalidOperationException("Task Scheduler");
+                folder = Call(svc, "GetFolder", "\\");
+                task = Call(folder, "RegisterTask", name, xml, 6 /* CREATE_OR_UPDATE */, sid, null, 3 /* INTERACTIVE_TOKEN */, null);
+                run = Call(task, "Run", (object)null);
+                int pid = 0;
+                for (int i = 0; i < 50 && pid == 0; i++)
+                {
+                    try { Call(run, "Refresh"); pid = Convert.ToInt32(Get(run, "EnginePID")); } catch { }
+                    if (pid == 0) System.Threading.Thread.Sleep(100);
+                }
+                string taskName = name;
+                int watched = pid;
+                // The task goes once the program ends (deleting it earlier could end the program too).
+                new System.Threading.Thread(() =>
+                {
+                    try { if (watched != 0) using (var p = Process.GetProcessById(watched)) p.WaitForExit(); } catch { }
+                    Delete(taskName);
+                }) { IsBackground = true }.Start();
+                return pid;
+            }
+            catch (TargetInvocationException ex)
+            {
+                Delete(name);
+                throw ex.InnerException ?? ex;
+            }
+            catch
+            {
+                Delete(name);
+                throw;
+            }
+            finally
+            {
+                foreach (var o in new[] { run, task, folder, svc }) if (o != null) Marshal.ReleaseComObject(o);
+            }
+        }
+
+        static void Delete(string name)
+        {
+            object svc = null, folder = null;
+            try
+            {
+                svc = Connect();
+                if (svc == null) return;
+                folder = Call(svc, "GetFolder", "\\");
+                Call(folder, "DeleteTask", name, 0);
+            }
+            catch { }
+            finally
+            {
+                foreach (var o in new[] { folder, svc }) if (o != null) Marshal.ReleaseComObject(o);
+            }
         }
 
         /// <summary>The task's definition, for the backup; null when it cannot be read.</summary>
@@ -619,6 +733,12 @@ namespace Wisp
                 string root = Settings.BackupDir;
                 if (Directory.Exists(root) && (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
                     throw new IOException(L.T("папка резервных копий — ссылка на другое место", "the backup folder is a link to another place"));
+                // The copies are imported as administrator later: only administrators may change them.
+                Directory.CreateDirectory(root);
+                // (A drive without rights, FAT on a USB stick, cannot have them: the removal goes on, but "bring the
+                // entry back" will refuse such copies.)
+                if (Secure.IsElevated && !Secure.OnlyAdminsCanChange(root))
+                    try { Secure.Harden(root); } catch { }
                 string stamp = DateTime.Now.ToString("yyyy-MM-dd HH-mm-ss");
                 for (int i = 1; ; i++)
                 {
@@ -665,10 +785,26 @@ namespace Wisp
         public static RemoveResult Remove(List<Leftover> items)
         {
             // Keys of signed-out users: their registry is loaded for the removal and its check.
-            using (UserHives.Load(UserHives.SidsIn(items.Select(i => i.SubKey)).ToList())) return RemoveNow(items);
+            var sids = UserHives.SidsIn(items.Select(i => i.SubKey)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            using (UserHives.Load(sids))
+            {
+                var unreachable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string sid in sids)
+                {
+                    if (UserHives.IsMounted(sid)) continue;
+                    if (UserHives.IsSignedIn(sid))
+                    {
+                        // Signed in since the list was made: their registry is under HKEY_USERS\SID now.
+                        foreach (var i in items.Where(x => string.Equals(UserHives.SidOf(x.SubKey), sid, StringComparison.OrdinalIgnoreCase)))
+                            i.SubKey = UserHives.Online(i.SubKey);
+                    }
+                    else unreachable.Add(sid);
+                }
+                return RemoveNow(items, unreachable);
+            }
         }
 
-        static RemoveResult RemoveNow(List<Leftover> items)
+        static RemoveResult RemoveNow(List<Leftover> items, HashSet<string> unreachable)
         {
             var r = new RemoveResult();
             string backup = NewBackupDir();
@@ -697,33 +833,58 @@ namespace Wisp
             var blocked = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // program → why it is left alone
             Func<Leftover, bool> open = l => !blocked.ContainsKey(l.App ?? "");
 
-            // 1. Services: stopped and deleted first, so their processes end and Windows does not restart them.
-            foreach (var s in items.Where(i => i.Kind == LeftoverKind.Service))
+            // 0. A signed-out user whose registry could not be loaded now: nothing of their program is touched
+            //    (half of it removed would only break it), and their keys are never counted as removed.
+            foreach (var i in items)
+            {
+                string sid = UserHives.SidOf(i.SubKey);
+                if (sid == null || !unreachable.Contains(sid)) continue;
+                string user = UserProfiles.BySid(sid) != null ? UserProfiles.BySid(sid).Name : sid;
+                string reason = L.T("реестр пользователя «" + user + "» сейчас не открыть", "the registry of user \"" + user + "\" cannot be opened now");
+                fail(i, reason);
+                if (!blocked.ContainsKey(i.App ?? "")) blocked[i.App ?? ""] = reason;
+            }
+
+            // 1. Services are stopped (not deleted yet), so their processes end and Windows does not restart them.
+            foreach (var s in items.Where(i => i.Kind == LeftoverKind.Service).Where(open))
             {
                 try
                 {
                     export(s.Hive, s.View, s.SubKey);
-                    Run("sc.exe", "stop \"" + s.Name + "\"", 15000);
-                    WaitStopped(s.Name);
-                    int code = Run("sc.exe", "delete \"" + s.Name + "\"", 15000);
-                    if (code != 0 && code != 1072 /* already marked for deletion */ && code != 1060 /* does not exist */)
-                        fail(s, L.T("служба не удаляется: ", "the service cannot be deleted: ") + Win32Message(code));
+                    string error = StopService(s.Name);
+                    if (error != null) fail(s, error);
                 }
                 catch (Exception ex) { fail(s, ex.Message); }
             }
 
             // 2. Whatever still runs from the program's folders would keep its files locked (the user saw the
             //    list and agreed, see RunningUnder). A program that keeps running — or whose service stays — is
-            //    left alone from here on: half of it removed would only break it.
+            //    left alone from here on: half of it removed would only break it. So its services are deleted only
+            //    after this, when it is sure the program can go.
             var folders = items.Where(i => i.Kind == LeftoverKind.Folder).ToList();
-            var survivors = KillProcessesUnder(folders.Where(StillTheSame).Select(f => FileOps.Norm(f.Path)).ToList());
+            var survivors = KillProcessesUnder(folders.Where(open).Where(StillTheSame).Select(f => FileOps.Norm(f.Path)).ToList());
             foreach (var sv in survivors)
             {
-                var owner = folders.FirstOrDefault(f => sv.Item1 != null && FileOps.IsUnder(sv.Item1, f.Path));
-                string app = owner != null ? owner.App ?? "" : "";
-                if (!blocked.ContainsKey(app)) blocked[app] = sv.Item2;
+                var owner = sv.Item1 == null ? null : folders.FirstOrDefault(f => FileOps.IsUnder(sv.Item1, f.Path));
+                if (owner == null)
+                {
+                    // Its path could not be read: which program it is cannot be told, so none of them goes on.
+                    foreach (var f in folders.Where(open).ToList()) blocked[f.App ?? ""] = sv.Item2;
+                    continue;
+                }
+                if (!blocked.ContainsKey(owner.App ?? "")) blocked[owner.App ?? ""] = sv.Item2;
             }
-            foreach (var s in items.Where(i => i.Kind == LeftoverKind.Service))
+            foreach (var s in items.Where(i => i.Kind == LeftoverKind.Service).Where(open))
+            {
+                try
+                {
+                    int code = Run("sc.exe", "delete \"" + s.Name + "\"", 15000);
+                    if (code != 0 && code != 1072 /* already marked for deletion */ && code != 1060 /* does not exist */)
+                        fail(s, L.T("служба не удаляется: ", "the service cannot be deleted: ") + Win32Message(code));
+                }
+                catch (Exception ex) { fail(s, ex.Message); }
+            }
+            foreach (var s in items.Where(i => i.Kind == LeftoverKind.Service).Where(open))
                 if (Check(s, r.Pending) == State.Present && !blocked.ContainsKey(s.App ?? ""))
                     blocked[s.App ?? ""] = L.T("служба ", "service ") + s.Name + L.T(" осталась", " is still there") + (why.ContainsKey(s) ? " — " + why[s] : "");
 
@@ -734,8 +895,9 @@ namespace Wisp
                 {
                     string xml = TaskScheduler.Xml(t.Name);
                     if (xml != null) File.WriteAllText(backupFile(L.T("Задача ", "Task ") + t.Name, ".xml"), xml, System.Text.Encoding.Unicode);
-                    int code = Run("schtasks.exe", "/delete /tn \"" + t.Name + "\" /f", 15000);
-                    if (code != 0) fail(t, "schtasks: " + code);
+                    string output;
+                    int code = Run("schtasks.exe", "/delete /tn \"" + t.Name + "\" /f", 15000, out output);
+                    if (code != 0) fail(t, "schtasks: " + (output.Trim().Length > 0 ? output.Trim() : code.ToString()));
                 }
                 catch (Exception ex) { fail(t, ex.Message); }
             }
@@ -775,9 +937,10 @@ namespace Wisp
             {
                 try
                 {
+                    if (Secure.Gone(f.Path)) continue;
                     if (!StillTheSame(f)) { fail(f, L.T("путь изменился", "the path changed")); continue; }
-                    if (File.Exists(f.Path)) Native.MoveToRecycleBin(new[] { f.Path });
-                    if (File.Exists(f.Path)) File.Delete(f.Path);
+                    Native.MoveToRecycleBin(new[] { f.Path });
+                    if (!Secure.Gone(f.Path)) File.Delete(f.Path);
                     RemoveEmptyStartMenuFolders(Path.GetDirectoryName(f.Path));
                 }
                 catch (Exception ex) { fail(f, ex.Message); }
@@ -785,12 +948,13 @@ namespace Wisp
             var pendingFolders = new HashSet<Leftover>();
             foreach (var d in folders.Where(open).OrderByDescending(f => f.Path.Length))
             {
-                if (!Directory.Exists(d.Path)) continue;
+                if (Secure.Gone(d.Path)) continue;
                 if (!FileOps.IsSafeRoot(d.Path) || !StillTheSame(d)) { fail(d, L.T("путь изменился", "the path changed")); continue; }
                 Native.MoveToRecycleBin(new[] { d.Path });
-                if (!Directory.Exists(d.Path) || !StillTheSame(d)) continue;
+                if (Secure.Gone(d.Path)) continue;
+                if (!StillTheSame(d)) { fail(d, L.T("путь изменился", "the path changed")); continue; }
                 bool pending;
-                string error = HardDelete(d.Path, r.Pending, out pending);
+                string error = HardDelete(d.Path, d.Final, r.Pending, out pending);
                 if (error != null) fail(d, error);
                 else if (pending) pendingFolders.Add(d);
             }
@@ -813,13 +977,20 @@ namespace Wisp
                     if (left != null) keep = L.T("не удалось удалить ", "could not remove ") + left.Path;
                     else
                     {
-                        string file = (e.Evidence ?? new List<string>()).FirstOrDefault(p => (File.Exists(p) || Directory.Exists(p)) && !IsPending(p, r.Pending));
+                        string file = (e.Evidence ?? new List<string>()).FirstOrDefault(p => !Secure.Gone(p) && !IsPending(p, r.Pending));
                         if (file != null) keep = L.T("на месте файлы программы: ", "the program's files are still there: ") + file;
                     }
                 }
                 if (keep != null)
                 {
                     fail(e, L.T("запись оставлена в списке — ", "entry kept in the list — ") + keep);
+                    foreach (var w in together) skipped.Add(w);
+                    continue;
+                }
+                // The entry first: if it cannot go, the installer registration stays with it (no half-registered product).
+                removeKey(e);
+                if (Check(e, r.Pending) != State.Gone)
+                {
                     foreach (var w in together) skipped.Add(w);
                     continue;
                 }
@@ -834,7 +1005,6 @@ namespace Wisp
                     catch (Exception ex) { fail(w, ex.Message); }
                 }
                 foreach (var w in together.Where(i => i.Kind == LeftoverKind.RegKey).OrderBy(i => i.SubKey.Length)) removeKey(w);
-                removeKey(e);
             }
 
             // 7. The result: every item is looked up again.
@@ -874,6 +1044,9 @@ namespace Wisp
         {
             try
             {
+                // A signed-out user's key while their registry is not loaded: missing says nothing.
+                string sid = UserHives.SidOf(l.SubKey);
+                if (sid != null && (l.IsRegistry || l.Kind == LeftoverKind.Service) && !UserHives.IsMounted(sid)) return State.Present;
                 switch (l.Kind)
                 {
                     case LeftoverKind.RegKey:
@@ -888,12 +1061,13 @@ namespace Wisp
                             return flag is int && (int)flag != 0 ? State.Pending : State.Present;
                         }
                     case LeftoverKind.Task:
-                        return TaskScheduler.Xml(l.Name) == null ? State.Gone : State.Present;
+                        string error;
+                        return TaskScheduler.Exists(l.Name, out error) ? State.Present : State.Gone;
                     case LeftoverKind.File:
-                        if (!File.Exists(l.Path)) return State.Gone;
+                        if (Secure.Gone(l.Path)) return State.Gone;
                         return IsPending(l.Path, pending) ? State.Pending : State.Present;
                     case LeftoverKind.Folder:
-                        if (!Directory.Exists(l.Path)) return State.Gone;
+                        if (Secure.Gone(l.Path)) return State.Gone;
                         return pendingFolders != null && pendingFolders.Contains(l) ? State.Pending : State.Present;
                 }
             }
@@ -911,13 +1085,16 @@ namespace Wisp
         /// names it) is deleted at the next restart and pending is set; anything else that refuses — a file a
         /// protection driver guards, say — is an error: the first one is returned (null when all went).
         /// </summary>
-        static string HardDelete(string dir, List<string> pendingList, out bool pending)
+        static string HardDelete(string dir, string expectedFinal, List<string> pendingList, out bool pending)
         {
             pending = false;
             string parent = Path.GetDirectoryName(dir.TrimEnd('\\'));
             string parentFinal = parent != null ? Secure.FinalPath(parent) : null;
             string dirFinal = Secure.FinalPath(dir);
             if (parentFinal == null || dirFinal == null) return L.T("папку не открыть", "the folder cannot be opened");
+            // Swapped for a junction since it was checked: never follow it.
+            if (Secure.HasReparsePoint(dir) || (expectedFinal != null && !string.Equals(dirFinal, expectedFinal, StringComparison.OrdinalIgnoreCase)))
+                return L.T("путь изменился", "the path changed");
             string error = null;
             var queued = new List<string>();
             var files = new List<FileEntry>();
@@ -925,7 +1102,7 @@ namespace Wisp
             foreach (var f in files)
             {
                 bool inUse;
-                if (Secure.Delete(f.Path, dirFinal, out inUse) || !File.Exists(f.Path)) continue;
+                if (Secure.Delete(f.Path, dirFinal, out inUse) || Secure.Gone(f.Path)) continue;
                 var by = inUse ? Secure.LockedBy(f.Path) : new List<string>();
                 if (by.Count > 0 && Secure.DeleteOnReboot(f.Path))
                 {
@@ -935,10 +1112,14 @@ namespace Wisp
                 }
                 if (error == null)
                     error = Path.GetFileName(f.Path) + ": " + (by.Count > 0
-                        ? L.T("занят (", "in use (") + string.Join(", ", by) + ")"
+                        ? L.T("занят (", "in use (") + string.Join(", ", by) + L.T(") — закройте программу и повторите", ") — close the program and try again")
+                        : f.Path.Length >= 250 ? L.T("слишком длинный путь", "the path is too long")
                         : L.T("доступ запрещён — файл защищён", "access denied — the file is protected"));
             }
             FileOps.RemoveEmptyDirs(dir, 0);
+            // Queued for the restart only if nothing else is left inside: a folder that could not be listed or a link
+            // inside would stay after the restart, while the folder counted as going.
+            if (pending && error == null) error = LeftInside(dir, queued);
             var rest = new List<string>();
             var stack = new Stack<string>();
             stack.Push(dir);
@@ -965,8 +1146,32 @@ namespace Wisp
             }
             if (error != null) pending = false;
             pendingList.AddRange(queued);
-            if (Directory.Exists(dir) && !pending && error == null) error = L.T("папка не удалилась", "the folder was not removed");
+            if (!Secure.Gone(dir) && !pending && error == null) error = L.T("папка не удалилась", "the folder was not removed");
             return error;
+        }
+
+        /// <summary>The first thing left in the folder that is neither a folder nor queued for the restart (null: none).</summary>
+        static string LeftInside(string dir, List<string> queued)
+        {
+            var stack = new Stack<string>();
+            stack.Push(dir);
+            while (stack.Count > 0)
+            {
+                string d = stack.Pop();
+                string[] entries;
+                try { entries = Directory.GetFileSystemEntries(d); }
+                catch (Exception ex) { return Path.GetFileName(d.TrimEnd('\\')) + ": " + ex.Message; }
+                foreach (string e in entries)
+                {
+                    FileAttributes a;
+                    try { a = File.GetAttributes(e); }
+                    catch (Exception ex) { return Path.GetFileName(e) + ": " + ex.Message; }
+                    if ((a & FileAttributes.ReparsePoint) != 0) return Path.GetFileName(e) + L.T(": ссылка внутри папки", ": a link inside the folder");
+                    if ((a & FileAttributes.Directory) != 0) stack.Push(e);
+                    else if (!queued.Any(q => FileOps.SamePath(q, e))) return Path.GetFileName(e) + L.T(": не удалился", ": was not removed");
+                }
+            }
+            return null;
         }
 
         /// <summary>A Start menu folder left empty by removing a shortcut goes too (never the Programs folder itself).</summary>
@@ -996,10 +1201,15 @@ namespace Wisp
             foreach (var p in Process.GetProcesses())
             {
                 string img = p.Id == self || p.Id <= 4 ? null : Secure.ImagePath(p.Id);
-                if (img != null && dirs.Any(d => img.StartsWith(d, StringComparison.OrdinalIgnoreCase))) list.Add(p);
+                if (img != null && Under(img, dirs)) list.Add(p);
                 else p.Dispose();
             }
             return list;
+        }
+
+        static bool Under(string img, List<string> dirs)
+        {
+            return dirs.Any(d => img.StartsWith(d, StringComparison.OrdinalIgnoreCase));
         }
 
         /// <summary>
@@ -1046,6 +1256,9 @@ namespace Wisp
                 {
                     try
                     {
+                        // Still the same program? Its ID may have gone to another process since the list was made.
+                        string img = Secure.ImagePath(p.Id);
+                        if (img == null || !Under(img, dirs)) continue;
                         p.Kill();
                         p.WaitForExit(5000);
                     }
@@ -1069,19 +1282,33 @@ namespace Wisp
             return left;
         }
 
-        /// <summary>Waits up to 10 s for the service to stop; true when it is stopped or gone.</summary>
-        static bool WaitStopped(string service)
+        /// <summary>
+        /// Stops the service and waits up to 15 s; null when it is stopped or gone, otherwise why not. Asked through
+        /// the service manager itself — the text of "sc query" is in the language of Windows.
+        /// </summary>
+        static string StopService(string service)
         {
-            var sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < 10000)
+            try
             {
-                string output;
-                Run("sc.exe", "query \"" + service + "\"", 5000, out output);
-                var m = Regex.Match(output ?? "", @"STATE\s*:\s*(\d+)");
-                if (!m.Success || m.Groups[1].Value == "1") return true;   // 1 = STOPPED
-                System.Threading.Thread.Sleep(300);
+                using (var sc = new System.ServiceProcess.ServiceController(service))
+                {
+                    if (sc.Status == System.ServiceProcess.ServiceControllerStatus.Stopped) return null;
+                    if (sc.Status != System.ServiceProcess.ServiceControllerStatus.StopPending) sc.Stop();
+                    sc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(15));
+                    return null;
+                }
             }
-            return false;
+            catch (System.ServiceProcess.TimeoutException)
+            {
+                return L.T("служба не остановилась за 15 с", "the service did not stop within 15 s");
+            }
+            catch (InvalidOperationException ex)
+            {
+                var w = ex.InnerException as System.ComponentModel.Win32Exception;
+                if (w != null && w.NativeErrorCode == 1060) return null;   // no such service
+                // Stopping may be refused (it does not accept stop): "sc delete" still marks it for removal.
+                return null;
+            }
         }
 
         static int Run(string exe, string args, int timeout)
@@ -1094,7 +1321,7 @@ namespace Wisp
         static int Run(string exe, string args, int timeout, out string output)
         {
             var sb = new System.Text.StringBuilder();
-            var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            var psi = new ProcessStartInfo(Secure.Tool(exe), args) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             using (var p = Process.Start(psi))
             {
                 p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
@@ -1121,7 +1348,8 @@ namespace Wisp
         [DllImport("kernel32.dll")]
         static extern ulong GetTickCount64();
 
-        static DateTime BootTime { get { return DateTime.Now - TimeSpan.FromMilliseconds(GetTickCount64()); } }
+        // In UTC: a change of the clock to or from summer time must not look like a restart.
+        static DateTime BootTime { get { return DateTime.UtcNow - TimeSpan.FromMilliseconds(GetTickCount64()); } }
 
         public static void Remember(IEnumerable<string> paths)
         {
@@ -1147,11 +1375,12 @@ namespace Wisp
                 {
                     int tab = line.IndexOf('\t');
                     DateTime then;
-                    if (tab < 0 || !DateTime.TryParse(line.Substring(0, tab), null, System.Globalization.DateTimeStyles.RoundtripKind, out then)) continue;
+                    if (tab < 0 || !DateTime.TryParse(line.Substring(0, tab), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out then)) continue;
+                    then = then.ToUniversalTime();
                     // The same boot (give or take the clock's drift): not restarted yet.
                     if (Math.Abs((then - boot).TotalMinutes) < 2) { keep.Add(line); continue; }
                     string path = line.Substring(tab + 1);
-                    if (File.Exists(path) || Directory.Exists(path)) left.Add(path);
+                    if (!Secure.Gone(path)) left.Add(path);
                 }
                 if (keep.Count > 0) File.WriteAllLines(FilePath, keep, System.Text.Encoding.UTF8);
                 else File.Delete(FilePath);

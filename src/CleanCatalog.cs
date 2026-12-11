@@ -29,15 +29,19 @@ namespace Wisp
 
         public bool Checked
         {
+            // Read by the scan and auto-clean threads while the UI changes it.
             get
             {
                 bool v;
-                return Settings.Items.TryGetValue(Id, out v) ? v : DefaultOn;
+                lock (Settings.Items) return Settings.Items.TryGetValue(Id, out v) ? v : DefaultOn;
             }
             set
             {
-                if (value == DefaultOn) Settings.Items.Remove(Id);
-                else Settings.Items[Id] = value;
+                lock (Settings.Items)
+                {
+                    if (value == DefaultOn) Settings.Items.Remove(Id);
+                    else Settings.Items[Id] = value;
+                }
             }
         }
 
@@ -73,6 +77,35 @@ namespace Wisp
 
         static Func<IEnumerable<string>> P(params string[] paths) { return () => paths; }
 
+        /// <summary>The subfolders of a folder except the named ones.</summary>
+        static IEnumerable<string> SubFolders(string dir, params string[] except)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return new string[0];
+                return Directory.GetDirectories(dir).Where(d => !except.Any(x => string.Equals(Path.GetFileName(d), x, StringComparison.OrdinalIgnoreCase))).ToList();
+            }
+            catch { return new string[0]; }
+        }
+
+        /// <summary>Windows is installing updates (the Modules Installer runs) or waits for a restart to finish them.</summary>
+        static bool UpdateBusy()
+        {
+            try
+            {
+                using (var b = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64))
+                {
+                    foreach (string k in new[] { @"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired",
+                                                 @"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending" })
+                        using (var key = b.OpenSubKey(k)) if (key != null) return true;
+                }
+                var procs = System.Diagnostics.Process.GetProcessesByName("TiWorker");
+                foreach (var p in procs) p.Dispose();
+                return procs.Length > 0;
+            }
+            catch { return true; }
+        }
+
         public static List<CleanGroup> Build()
         {
             var groups = new List<CleanGroup>();
@@ -96,7 +129,8 @@ namespace Wisp
             {
                 Id = "sys.inetcache", Ru = "Кэш интернета Windows", En = "Windows internet cache",
                 NoteRu = "INetCache", NoteEn = "INetCache",
-                Roots = UserProfiles.Local(@"Microsoft\Windows\INetCache"),
+                // Content.Outlook holds the copies of attachments opened from Outlook (edits to them live there).
+                Roots = () => UserProfiles.All.SelectMany(p => SubFolders(Path.Combine(p.Local, @"Microsoft\Windows\INetCache"), "Content.Outlook")),
             });
             Add(sys, new CleanItem
             {
@@ -110,7 +144,9 @@ namespace Wisp
             {
                 Id = "upd.download", Ru = "Загрузки Центра обновления", En = "Windows Update downloads",
                 NoteRu = @"SoftwareDistribution\Download", NoteEn = @"SoftwareDistribution\Download",
-                Roots = P(Path.Combine(Win, @"SoftwareDistribution\Download")),
+                // Not while Windows is installing updates or waits for a restart to finish them; fresh downloads stay.
+                Roots = () => UpdateBusy() ? new string[0] : new[] { Path.Combine(Win, @"SoftwareDistribution\Download") },
+                MinAgeHours = 24,
             });
             Add(upd, new CleanItem
             {
@@ -135,7 +171,8 @@ namespace Wisp
                 {
                     Id = "br." + b.Id, Ru = "Кэш " + b.Name, En = b.Name + " cache",
                     NoteRu = b.Profiles.Count > 1 ? "Профилей: " + b.Profiles.Count : "", NoteEn = b.Profiles.Count > 1 ? "Profiles: " + b.Profiles.Count : "",
-                    Roots = () => browser.Profiles.SelectMany(p => p.Paths(BrowserData.Cache)),
+                    // Not while the browser runs: its cache index would no longer match the files.
+                    Roots = () => browser.IsRunning ? Enumerable.Empty<string>() : browser.Profiles.SelectMany(p => p.Paths(BrowserData.Cache)),
                 });
             }
 

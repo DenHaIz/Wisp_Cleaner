@@ -277,7 +277,7 @@ namespace Wisp
         {
             var f = SelectedFile();
             if (f == null) return;
-            try { System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + f.Path + "\""); }
+            try { System.Diagnostics.Process.Start(Secure.Tool("explorer.exe"), "/select,\"" + f.Path + "\""); }
             catch (Exception ex) { Host.ShowToast(ex.Message, ToastKind.Error); }
         }
 
@@ -354,9 +354,17 @@ namespace Wisp
             UpdateButtons();
             var th = new Thread(() =>
             {
-                Native.MoveToRecycleBin(sel.Select(f => f.Path));
-                var gone = sel.Where(f => !File.Exists(f.Path)).ToList();
-                History.Add(HistoryKind.Files, gone.Sum(f => f.Size), string.Join(", ", gone.Select(f => f.Name).Take(20)));
+                var gone = new List<FileItem>();
+                try
+                {
+                    // What cannot go to the Recycle Bin (too big for it, a network or USB drive) is not destroyed
+                    // silently: Windows asks first.
+                    Native.MoveToRecycleBin(sel.Select(f => f.Path), true);
+                    // Gone only when Windows says "not found" ("access denied" is not gone).
+                    gone = sel.Where(f => Secure.Gone(f.Path)).ToList();
+                    if (gone.Count > 0) History.Add(HistoryKind.Files, gone.Sum(f => f.Size), string.Join(", ", gone.Select(f => f.Name).Take(20)));
+                }
+                catch { }
                 Post(() => DeleteDone(sel, gone));
             }) { IsBackground = true };
             th.SetApartmentState(ApartmentState.STA);

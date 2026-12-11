@@ -43,6 +43,8 @@ namespace Wisp
                 TextAlign = ContentAlignment.MiddleCenter,
                 Location = new Point(pad, pad - Theme.S(4)),
             };
+            var glyphFont = icon.Font;
+            icon.Disposed += (s, e) => glyphFont.Dispose();   // its own font, not one of the theme's
             var msg = new SmoothLabel
             {
                 Text = message,
@@ -149,7 +151,8 @@ namespace Wisp
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (!closingDone)
+            // Only a close by the user fades out first; Windows shutting down or the app exiting is never held up.
+            if (!closingDone && (e.CloseReason == CloseReason.UserClosing || e.CloseReason == CloseReason.None))
             {
                 // Title-bar close or Alt+F4: fade out first, then close for real.
                 e.Cancel = true;

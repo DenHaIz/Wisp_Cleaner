@@ -134,7 +134,8 @@ namespace Wisp
             sb.AppendLine("LastLowSpace=" + FormatDate(LastLowSpace));
             sb.AppendLine("TrayHintShown=" + (TrayHintShown ? "1" : "0"));
             sb.AppendLine("[Items]");
-            foreach (var kv in Items) sb.AppendLine(kv.Key + "=" + (kv.Value ? "1" : "0"));
+            lock (Items)
+                foreach (var kv in Items) sb.AppendLine(kv.Key + "=" + (kv.Value ? "1" : "0"));
             try { File.WriteAllText(IniPath, sb.ToString(), new UTF8Encoding(false)); }
             catch { }
             if (Saved != null) Saved();

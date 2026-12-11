@@ -111,15 +111,22 @@ namespace Wisp
                         // the real path is checked again at the moment of deletion.
                         string root = roots.FirstOrDefault(r => FileOps.IsUnder(f.Path, r));
                         if (root == null) continue;
+                        // The file may have been made anew since the scan (the same name in Temp, a new thumbnail
+                        // cache): its age is checked again, and the size freed is what it is now.
+                        long size;
+                        if (!StillOld(f.Path, item.MinAgeHours, out size)) continue;
                         if (FileOps.DeleteFile(f.Path, finals[root]))
                         {
-                            result.Freed += f.Size;
+                            result.Freed += size;
                             result.Files++;
                         }
                         else result.Failed++;
                         report();
                     }
-                    foreach (string r in roots) FileOps.RemoveEmptyDirs(r, item.MinAgeHours);
+                    // Empty folders go only where everything is cleaned: with file patterns (logs only, say) or without
+                    // recursion the folders are not the item's to remove.
+                    if (item.Recursive && (item.Patterns == null || item.Patterns.Length == 0))
+                        foreach (string r in roots) FileOps.RemoveEmptyDirs(r, item.MinAgeHours);
                 }
                 if (result.Freed > before) result.Items.Add(item.Name);
                 report();
@@ -128,8 +135,39 @@ namespace Wisp
             return result;
         }
 
+        /// <summary>The file is still there and still older than the item's age limit; size: its size now.</summary>
+        static bool StillOld(string path, int minAgeHours, out long size)
+        {
+            size = 0;
+            try
+            {
+                var fi = new System.IO.FileInfo(path);
+                if (!fi.Exists) return false;
+                size = fi.Length;
+                if (minAgeHours <= 0) return true;
+                DateTime cutoff = DateTime.UtcNow.AddHours(-minAgeHours);
+                return fi.LastWriteTimeUtc < cutoff && fi.CreationTimeUtc < cutoff;
+            }
+            catch { return false; }
+        }
+
         /// <summary>Scan + clean of the checked items without any UI (tray auto-clean and /clean).</summary>
         public static CleanResult RunUnattended()
+        {
+            // One unattended clean at a time on the PC: "/clean" from a task and the tray's auto-clean (or two
+            // administrators' copies) would otherwise delete the same files side by side.
+            using (var m = new Mutex(false, @"Global\WispCleaner.Clean"))
+            {
+                bool mine;
+                try { mine = m.WaitOne(0); }
+                catch (AbandonedMutexException) { mine = true; }
+                if (!mine) return new CleanResult();
+                try { return RunUnattendedNow(); }
+                finally { m.ReleaseMutex(); }
+            }
+        }
+
+        static CleanResult RunUnattendedNow()
         {
             var groups = CleanCatalog.Build();
             foreach (var g in groups) g.Items.RemoveAll(i => !i.Checked);

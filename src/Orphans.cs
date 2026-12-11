@@ -38,6 +38,9 @@ namespace Wisp
         {
             string root = Settings.BackupDir;
             if (!Directory.Exists(root)) return;
+            // Copies made before 1.3 sit in a folder users can change: it is given administrators-only rights.
+            if (Secure.IsElevated && !Secure.OnlyAdminsCanChange(root))
+                try { Secure.Harden(root); } catch { }
             var names = new HashSet<string>(installed.Where(a => a.Kind == AppKind.Win32).Select(a => a.Name), StringComparer.OrdinalIgnoreCase);
             // The newest backup of a program wins.
             foreach (string dir in Directory.GetDirectories(root).OrderByDescending(d => Directory.GetLastWriteTimeUtc(d)))
@@ -47,8 +50,12 @@ namespace Wisp
                 {
                     try
                     {
+                        // A copy anyone could have written is never offered for import as administrator.
+                        if (Secure.IsElevated && !Secure.OnlyAdminsCanWrite(file, root)) continue;
                         var reg = RegFile.Read(file);
                         if (reg == null || !entryPath.IsMatch(reg.Key)) continue;
+                        // A machine-wide installer registration comes with an Uninstall entry of its own: that copy is the one to bring back.
+                        if (reg.Key.IndexOf(@"\Installer\UserData\S-1-5-18\", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                         string sid = reg.Sid;
                         Func<string, string> val = n => UserProfiles.Expand(reg.Value(n) ?? "", sid).Trim();
                         string name = val("DisplayName");
@@ -111,19 +118,55 @@ namespace Wisp
             // Saved while its user was signed out (HKEY_USERS\WispUser_SID): back into their registry — loaded
             // again for the import, or, when they are signed in now, rewritten to HKEY_USERS\SID.
             string file = app.BackupReg, temp = null;
+            if (Secure.IsElevated && !Secure.OnlyAdminsCanWrite(file, Settings.BackupDir))
+            {
+                error = L.T("копию мог изменить не администратор — она не импортируется", "the backup could have been changed by a non-administrator — it is not imported");
+                return false;
+            }
             var reg = RegFile.Read(file);
-            string sid = reg != null && reg.Key.StartsWith(@"HKEY_USERS\" + UserHives.MountPrefix, StringComparison.OrdinalIgnoreCase) ? reg.Sid : null;
+            if (reg == null || reg.Sections.Any(s => s.StartsWith("-") ||
+                    !(s.Equals(reg.Key, StringComparison.OrdinalIgnoreCase) || s.StartsWith(reg.Key + "\\", StringComparison.OrdinalIgnoreCase))))
+            {
+                // Only the program's own entry is brought back — never other keys a file might carry.
+                error = L.T("в копии есть другие разделы реестра", "the backup holds other registry keys");
+                return false;
+            }
+            // Saved for a user's registry (HKEY_USERS\WispUser_SID or HKEY_USERS\SID): back into their registry —
+            // under HKEY_USERS\SID while they are signed in, loaded again under WispUser_SID while they are not.
+            var m = Regex.Match(reg.Key, @"^HKEY_USERS\\(?:" + UserHives.MountPrefix + @")?(S-1-[0-9\-]+)\\", RegexOptions.IgnoreCase);
+            string sid = m.Success ? m.Groups[1].Value : null;
             try
             {
                 using (sid != null ? UserHives.Load(new[] { sid }) : null)
                 {
-                    if (sid != null && !UserHives.Roots().Any(r => string.Equals(r.Sid, sid, StringComparison.OrdinalIgnoreCase)))
+                    string target = reg.Key;
+                    if (sid != null)
                     {
-                        temp = Path.Combine(Path.GetTempPath(), "WispCleaner restore " + Guid.NewGuid().ToString("N") + ".reg");
-                        File.WriteAllText(temp, File.ReadAllText(file).Replace(@"[HKEY_USERS\" + UserHives.MountPrefix, @"[HKEY_USERS\"), Encoding.Unicode);
-                        file = temp;
+                        string rest = reg.Key.Substring(m.Length - 1);   // "\Software\..."
+                        string now = UserHives.IsMounted(sid) ? @"HKEY_USERS\" + UserHives.MountPrefix + sid
+                                   : UserHives.IsSignedIn(sid) ? @"HKEY_USERS\" + sid : null;
+                        if (now == null)
+                        {
+                            error = L.T("реестр этого пользователя сейчас не открыть", "this user's registry cannot be opened now");
+                            return false;
+                        }
+                        string was = reg.Key.Substring(0, m.Length - 1);
+                        target = now + rest;
+                        if (!string.Equals(was, now, StringComparison.OrdinalIgnoreCase))
+                        {
+                            temp = Path.Combine(Path.GetTempPath(), "WispCleaner restore " + Guid.NewGuid().ToString("N") + ".reg");
+                            File.WriteAllText(temp, File.ReadAllText(file).Replace("[" + was + "\\", "[" + now + "\\").Replace("[" + was + "]", "[" + now + "]"), Encoding.Unicode);
+                            file = temp;
+                        }
                     }
-                    return Import(file, app.View, out error);
+                    if (!Import(file, app.View, out error)) return false;
+                    // reg.exe may report success and still not write: the entry is looked up.
+                    if (!KeyThere(target, app.View))
+                    {
+                        error = L.T("после импорта записи нет в реестре", "the entry is not in the registry after the import");
+                        return false;
+                    }
+                    return true;
                 }
             }
             finally
@@ -132,20 +175,49 @@ namespace Wisp
             }
         }
 
+        static bool KeyThere(string fullKey, RegistryView view)
+        {
+            int slash = fullKey.IndexOf('\\');
+            if (slash < 0) return false;
+            RegistryHive hive;
+            switch (fullKey.Substring(0, slash).ToUpperInvariant())
+            {
+                case "HKEY_LOCAL_MACHINE": hive = RegistryHive.LocalMachine; break;
+                case "HKEY_CURRENT_USER": hive = RegistryHive.CurrentUser; break;
+                case "HKEY_USERS": hive = RegistryHive.Users; break;
+                default: return true;   // cannot tell: reg.exe's answer stands
+            }
+            try
+            {
+                using (var b = RegistryKey.OpenBaseKey(hive, view))
+                using (var k = b.OpenSubKey(fullKey.Substring(slash + 1)))
+                    return k != null;
+            }
+            catch { return true; }
+        }
+
         static bool Import(string file, RegistryView view, out string error)
         {
             error = null;
-            var psi = new ProcessStartInfo("reg.exe", "import \"" + file + "\"" + (view == RegistryView.Registry32 ? " /reg:32" : " /reg:64"))
+            var psi = new ProcessStartInfo(Secure.Tool("reg.exe"), "import \"" + file + "\"" + (view == RegistryView.Registry32 ? " /reg:32" : " /reg:64"))
             {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true,
             };
             using (var p = Process.Start(psi))
             {
-                string err = p.StandardError.ReadToEnd();
-                p.StandardOutput.ReadToEnd();
-                if (!p.WaitForExit(30000)) { try { p.Kill(); } catch { } }
-                if (p.HasExited && p.ExitCode == 0) return true;
-                error = err.Trim().Length > 0 ? err.Trim() : "reg import: " + (p.HasExited ? p.ExitCode.ToString() : "timeout");
+                // Read as it comes, so the timeout holds even if reg.exe hangs.
+                var sb = new StringBuilder();
+                p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
+                p.OutputDataReceived += (s, e) => { };
+                p.BeginErrorReadLine();
+                p.BeginOutputReadLine();
+                bool exited = p.WaitForExit(30000);
+                if (exited) p.WaitForExit();
+                else { try { p.Kill(); } catch { } }
+                if (exited && p.ExitCode == 0) return true;
+                string err;
+                lock (sb) err = sb.ToString().Trim();
+                error = err.Length > 0 ? err : "reg import: " + (exited ? p.ExitCode.ToString() : "timeout");
                 return false;
             }
         }
@@ -321,6 +393,7 @@ namespace Wisp
     class RegFile
     {
         public string Key = "";
+        public readonly List<string> Sections = new List<string>();   // every [key] of the file, in order ("-…" for deletions)
         readonly Dictionary<string, string> values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public string Value(string name)
@@ -336,7 +409,7 @@ namespace Wisp
             {
                 var m = Regex.Match(Key, @"^HKEY_USERS\\(?:" + UserHives.MountPrefix + @")?(S-1-[0-9\-]+)\\", RegexOptions.IgnoreCase);
                 if (m.Success) return m.Groups[1].Value;
-                m = Regex.Match(Key, @"\\Installer\\UserData\\(S-1-5-21-[0-9\-]+)\\Products\\", RegexOptions.IgnoreCase);
+                m = Regex.Match(Key, @"\\Installer\\UserData\\(S-1-(?:5-21|12-1)-[0-9\-]+)\\Products\\", RegexOptions.IgnoreCase);
                 if (m.Success) return m.Groups[1].Value;
                 return Key.StartsWith("HKEY_CURRENT_USER\\", StringComparison.OrdinalIgnoreCase) ? Secure.SelfSid : null;
             }
@@ -375,6 +448,7 @@ namespace Wisp
                 if (line.StartsWith("[") && line.EndsWith("]"))
                 {
                     section = line.Substring(1, line.Length - 2);
+                    f.Sections.Add(section);
                     if (f.Key.Length == 0) { f.Key = section; want = true; }
                     else want = section.Equals(f.Key + @"\InstallProperties", StringComparison.OrdinalIgnoreCase);
                     continue;

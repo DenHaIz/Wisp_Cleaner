@@ -334,6 +334,13 @@ namespace Wisp
         public void ShowFromTray()
         {
             allowShow = true;
+            if (fading)
+            {
+                // Asked back while fading out to the tray: the fade must not hide it after all.
+                Anim.Cancel(this);
+                fading = false;
+                Opacity = 1;
+            }
             if (!Visible)
             {
                 Opacity = 0;
@@ -389,6 +396,8 @@ namespace Wisp
         {
             base.OnResize(e);
             if (WindowState == FormWindowState.Minimized || ClientSize.Width < 10 || pages == null) return;
+            // A transition's picture has the old size: it ends at once rather than show stale content.
+            Transition.FinishAll();
             float z = ZoomFor(ClientSize);
             if (Math.Abs(z - Theme.Zoom) > 0.001f) ApplyZoom(z);
         }
@@ -525,7 +534,9 @@ namespace Wisp
             else if (!Settings.AutoClean && tray != null)
             {
                 tray.Visible = false;
+                var icon = tray.Icon;
                 tray.Dispose();
+                if (icon != null) icon.Dispose();
                 tray = null;
             }
         }
@@ -558,7 +569,9 @@ namespace Wisp
         {
             if (autoRunning || cleanPage.Busy) return;
             autoRunning = true;
-            if (Visible) BeginBusy();
+            // The busy count taken here is the one given back at the end, whether the window is shown by then or not.
+            bool counted = Visible;
+            if (counted) BeginBusy();
             var th = new Thread(() =>
             {
                 CleanResult r = null;
@@ -566,7 +579,7 @@ namespace Wisp
                 catch { }
                 try
                 {
-                    BeginInvoke((MethodInvoker)delegate { AutoCleanDone(r, manual); });
+                    BeginInvoke((MethodInvoker)delegate { AutoCleanDone(r, manual, counted); });
                 }
                 catch (InvalidOperationException) { }
             }) { IsBackground = true, Priority = ThreadPriority.BelowNormal };
@@ -574,15 +587,15 @@ namespace Wisp
             th.Start();
         }
 
-        void AutoCleanDone(CleanResult r, bool manual)
+        void AutoCleanDone(CleanResult r, bool manual, bool counted)
         {
             autoRunning = false;
-            if (Visible) EndBusy();
+            if (counted) EndBusy();
             if (Settings.Schedule == Schedule.LowSpace) Settings.LastLowSpace = DateTime.Now;
             Settings.LastAuto = DateTime.Now;
             Settings.Save();
             long freed = r != null ? r.Freed : 0;
-            History.Add(HistoryKind.Auto, freed, r != null ? string.Join(", ", r.Items) : "");
+            if (freed > 0) History.Add(HistoryKind.Auto, freed, string.Join(", ", r.Items));
             string text = freed > 0
                 ? L.T("Автоочистка: освобождено ", "Auto-clean: freed ") + L.Size(freed)
                 : L.T("Автоочистка: мусора не найдено", "Auto-clean: no junk found");
