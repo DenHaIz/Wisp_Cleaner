@@ -52,6 +52,20 @@ namespace Wisp
             }
         }
 
+        /// <summary>Empties the journal; what it says was freed stays in the total. False when the file could not be deleted.</summary>
+        public static bool Clear()
+        {
+            long all = TotalFreed();
+            lock (sync)
+            {
+                try { File.Delete(Settings.LogPath); }
+                catch { return false; }
+                Settings.FreedBefore = all;
+            }
+            Settings.Save();
+            return true;
+        }
+
         /// <summary>Newest first.</summary>
         public static List<HistoryEntry> Load(int max = 500)
         {
@@ -85,7 +99,7 @@ namespace Wisp
             {
                 if (total < 0)
                 {
-                    long sum = 0;
+                    long sum = Settings.FreedBefore;
                     foreach (var e in Load(int.MaxValue)) sum += e.Bytes;
                     total = sum;
                 }

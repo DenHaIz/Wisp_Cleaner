@@ -57,18 +57,25 @@ namespace Wisp
 
         static string Final(SafeFileHandle h)
         {
+            // A volume mounted into a folder without a letter of its own (the profile containers of a domain, FSLogix) has
+            // no "C:\…" name: its own one then (VOLUME_NAME_GUID), the same for the folder and for what is in it.
+            return Final(h, 0) ?? Final(h, 1);
+        }
+
+        static string Final(SafeFileHandle h, uint kind)
+        {
             var sb = new StringBuilder(1024);
-            uint n = GetFinalPathNameByHandle(h, sb, (uint)sb.Capacity, 0);
+            uint n = GetFinalPathNameByHandle(h, sb, (uint)sb.Capacity, kind);
             if (n >= sb.Capacity)
             {
                 // A longer path: n is the size it needs.
                 sb = new StringBuilder((int)n + 1);
-                n = GetFinalPathNameByHandle(h, sb, (uint)sb.Capacity, 0);
+                n = GetFinalPathNameByHandle(h, sb, (uint)sb.Capacity, kind);
             }
             if (n == 0 || n >= sb.Capacity) return null;
             string p = sb.ToString();
             if (p.StartsWith(@"\\?\UNC\")) p = @"\\" + p.Substring(8);
-            else if (p.StartsWith(@"\\?\")) p = p.Substring(4);
+            else if (p.StartsWith(@"\\?\") && !p.StartsWith(@"\\?\Volume", StringComparison.OrdinalIgnoreCase)) p = p.Substring(4);
             return p.TrimEnd('\\') + "\\";
         }
 
@@ -181,9 +188,40 @@ namespace Wisp
         {
             string sid = id == null ? "" : id.Value;
             foreach (string t in trustedSids) if (sid == t) return true;
-            // The elevated account itself: another administrator typed in at UAC, or the system-managed
-            // account of Windows' administrator protection.
-            return IsElevated && string.Equals(sid, SelfSid, StringComparison.OrdinalIgnoreCase);
+            return SelfTrusted && string.Equals(sid, SelfSid, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        static extern bool GetTokenInformation(IntPtr token, int cls, out int info, int size, out int needed);
+
+        static int selfTrusted = -1;
+
+        /// <summary>
+        /// Whether this program's own account counts as "administrators only". Not with ordinary UAC: the elevated
+        /// program and everything the same person runs without administrator rights share one account, so what it may
+        /// change, any program of theirs may. It does when no such half exists (UAC is off, the built-in
+        /// administrator), or when the elevated account is not the one at the PC: another administrator typed in at
+        /// UAC, or the system-managed account of Windows' administrator protection.
+        /// </summary>
+        static bool SelfTrusted
+        {
+            get
+            {
+                if (selfTrusted < 0)
+                {
+                    bool yes = false;
+                    if (IsElevated)
+                        using (var me = WindowsIdentity.GetCurrent())
+                        {
+                            int type, needed;
+                            // TokenElevationType 1: a whole token, there is no limited half.
+                            yes = GetTokenInformation(me.Token, 18, out type, 4, out needed) && type == 1 ||
+                                  !string.IsNullOrEmpty(ShellSid) && !string.Equals(ShellSid, SelfSid, StringComparison.OrdinalIgnoreCase);
+                        }
+                    selfTrusted = yes ? 1 : 0;
+                }
+                return selfTrusted == 1;
+            }
         }
 
         /// <summary>Someone other than administrators and the system owns the object or is granted one of these rights on it.</summary>
@@ -243,6 +281,17 @@ namespace Wisp
                     dir = Path.GetDirectoryName(dir);
                 }
                 return false;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>The file or folder belongs to this account.</summary>
+        public static bool OwnedBy(string dir, string sid)
+        {
+            try
+            {
+                var owner = Directory.GetAccessControl(dir, AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier));
+                return owner != null && string.Equals(owner.Value, sid, StringComparison.OrdinalIgnoreCase);
             }
             catch { return false; }
         }

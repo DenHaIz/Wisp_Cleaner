@@ -22,12 +22,18 @@ namespace Wisp
         readonly Card dataCard = new Card(), extCard = new Card();
         readonly CategoryList list = new CategoryList();
         readonly Panel extHost = new BufferedPanel();
+        readonly SoftTip tip = new SoftTip();
         readonly ThemedListView lvExt = new ThemedListView();
         List<BrowserInfo> browsers = new List<BrowserInfo>();
         List<ExtensionInfo> extensions = new List<ExtensionInfo>();
         // The groups shown (or about to be shown: the list may still be fading over to them).
         List<CatGroup> groups = new List<CatGroup>();
         bool loading, cleaning, loaded;
+        /// <summary>A stop makes a reading thread's late answers stale.</summary>
+        volatile int loadRun;
+        volatile bool stopClean;
+        Activity loadTask;
+        public override bool Working { get { return cleaning; } }
         // Process lookups are slow: refreshed on worker threads, read by the UI.
         List<string> running = new List<string>();
 
@@ -40,32 +46,32 @@ namespace Wisp
         {
             toolbar.Dock = DockStyle.Top;
             toolbar.Height = S(60);
-            btnClean = Button("\uE74D", ButtonKind.Primary);
+            btnClean = Button("@broom", ButtonKind.Primary);
             btnClean.Click += (s, e) => DoClean();
-            btnRefresh = Button("\uE72C");
+            Reserve(btnClean, "Очистить выбранное", "Clean selected", " · 888,8\u00A0МБ");
+            btnRefresh = Button("@refresh", ButtonKind.Ghost);
             btnRefresh.Click += (s, e) => RefreshData();
             foreach (Control c in new Control[] { btnClean, btnRefresh, note }) toolbar.Controls.Add(c);
             toolbar.Resize += (s, e) => LayoutToolbar();
 
-            dataCard.TitleBase = 48;
+            dataCard.TitleBase = 52;
             list.CheckedChanged += (s, e) => UpdateButtons();
             dataCard.Controls.Add(list);
             dataCard.Resize += (s, e) => list.SetBounds(S(2), dataCard.TitleHeight, dataCard.Width - S(4), dataCard.Height - dataCard.TitleHeight - S(6));
 
-            extCard.TitleBase = 48;
-            btnOpenExt = Button("\uE8A7", ButtonKind.Ghost);
+            extCard.TitleBase = 52;
+            btnOpenExt = Button("@open", ButtonKind.Ghost);
             btnOpenExt.SetBaseHeight(32);
             btnOpenExt.Click += (s, e) => OpenExtension();
             lvExt.MultiSelect = false;
             lvExt.Numeric = new[] { false, false, false, true };
             lvExt.SelectedIndexChanged += (s, e) => btnOpenExt.Enabled = lvExt.SelectedItems.Count > 0;
-            lvExt.ItemActivate += (s, e) => OpenExtension();
+            lvExt.KeyDown += (s, e) => { if (e.KeyCode != Keys.Enter) return; OpenExtension(); e.Handled = e.SuppressKeyPress = true; };
             foreach (int w in new[] { 200, 150, 80, 80 }) lvExt.Columns.Add("", S(w));
             lvExt.ColumnWeights = new[] { 0.4f, 0.26f, 0.16f, 0.18f };
             lvExt.ColumnMins = new[] { 120, 100, 96, 96 };
-            lvExt.DefaultGlyph = "\uEA86";
+            lvExt.DefaultGlyph = "@widgets";
             lvExt.Dock = DockStyle.Fill;
-            extHost.Padding = new Padding(0, 1, 0, 0);
             extHost.Controls.Add(lvExt);
             extCard.Controls.Add(extHost);
             extCard.Controls.Add(btnOpenExt);
@@ -89,7 +95,7 @@ namespace Wisp
         void LayoutExtCard()
         {
             btnOpenExt.Location = new Point(extCard.Width - btnOpenExt.Width - S(12), (extCard.TitleHeight - btnOpenExt.Height) / 2);
-            extHost.SetBounds(S(1), extCard.TitleHeight, extCard.Width - S(2), extCard.Height - extCard.TitleHeight - S(8));
+            extHost.SetBounds(S(8), extCard.TitleHeight, extCard.Width - S(16), extCard.Height - extCard.TitleHeight - S(10));
         }
 
         void LayoutPage()
@@ -98,8 +104,8 @@ namespace Wisp
             int w = Width - pad * 2;
             // Narrow windows split evenly so the extension columns keep room; wide ones favour the data.
             int leftW = (int)(w * (w < S(1100) ? 0.5f : 0.56f));
-            dataCard.SetBounds(pad, top, leftW, Height - top - pad);
-            extCard.SetBounds(pad + leftW + S(16), top, w - leftW - S(16), Height - top - pad);
+            dataCard.SetBounds(pad, top, leftW, Height - top - S(4));
+            extCard.SetBounds(pad + leftW + S(16), top, w - leftW - S(16), Height - top - S(4));
         }
 
         void LayoutToolbar()
@@ -114,7 +120,7 @@ namespace Wisp
         {
             base.ApplyTheme();
             toolbar.BackColor = Theme.Current.Bg;
-            extHost.BackColor = Theme.Current.Border;
+            extHost.BackColor = Theme.Current.Surface;
             lvExt.ApplyTheme();
             list.Invalidate();
         }
@@ -124,13 +130,13 @@ namespace Wisp
             dataCard.Title = L.T("Данные браузеров", "Browser data");
             list.EmptyText = L.T("Браузеры не найдены", "No browsers found");
             extCard.Title = L.T("Расширения", "Extensions");
-            SetButton(btnRefresh, L.T("Обновить", "Refresh"));
+            tip.SetToolTip(btnRefresh, L.T("Прочитать браузеры заново (F5)", "Read the browsers again (F5)"), L.T("Обновить", "Refresh"));
+            tip.SetToolTip(btnOpenExt, L.T("Страница расширения в его браузере: там его можно отключить или удалить", "The extension's page in its browser, where it can be turned off or removed"));
             SetButton(btnOpenExt, L.T("Открыть в браузере", "Open in browser"));
             LayoutExtCard();
             string[] cols = { L.T("Расширение", "Extension"), L.T("Браузер", "Browser"), L.T("Версия", "Version"), L.T("Размер", "Size") };
             for (int i = 0; i < cols.Length; i++) lvExt.Columns[i].Text = cols[i];
             if (loaded) RenderExtensions();
-            else lvExt.EmptyText = L.T("Загрузка…", "Loading…");
             UpdateButtons();
             dataCard.Invalidate();
             extCard.Invalidate();
@@ -172,20 +178,24 @@ namespace Wisp
         {
             if (loading) return;
             loading = true;
+            int run = ++loadRun;
+            list.EmptyText = L.T("Браузеры не найдены", "No browsers found");
             if (groups.Count == 0) list.Loading = true;
             if (!loaded) lvExt.Loading = true;
-            Host.BeginBusy();
+            loadTask = Host.BeginTask(L.T("Чтение данных браузеров…", "Reading the browsers' data…"), 1, 6000, () => StopLoad(run), !Visible);
             UpdateButtons();
             var th = new Thread(() =>
             {
-                var found = Browsers.Detect();
+                List<BrowserInfo> found;
+                try { found = Browsers.Detect(); }
+                catch { found = new List<BrowserInfo>(); }
                 var made = new List<CatGroup>();
                 var all = new List<Tuple<CatItem, Target>>();
                 foreach (var b in found)
                     foreach (var p in b.Profiles)
                     {
                         var profile = p;
-                        var g = new CatGroup { Tag = profile, Glyph = "\uE774", Name = () => profile.Title,
+                        var g = new CatGroup { Tag = profile, Glyph = "@globe", Name = () => profile.Title,
                             Desc = () => L.T("Профиль: ", "Profile: ") + profile.Name + (profile.Browser.Kind == BrowserKind.Firefox ? " · Firefox" : "") };
                         foreach (BrowserData d in Enum.GetValues(typeof(BrowserData)))
                         {
@@ -204,36 +214,66 @@ namespace Wisp
                         made.Add(g);
                     }
                 if (made.Count > 0) made[0].Expanded = true;
-                var run = RunningNames(found);
+                var now = RunningNames(found);
                 RunUI(() =>
                 {
+                    if (run != loadRun) return;
+                    // Ticks and open groups stay as they were set.
+                    foreach (var g in made)
+                    {
+                        var was = groups.Find(x => ((BrowserProfile)x.Tag).Dir == ((BrowserProfile)g.Tag).Dir);
+                        if (was == null) continue;
+                        g.Expanded = was.Expanded;
+                        for (int i = 0; i < g.Items.Count && i < was.Items.Count; i++) g.Items[i].Checked = was.Items[i].Checked;
+                    }
                     browsers = found;
-                    running = run;
+                    running = now;
                     groups = made;
                     Transition.CrossFade(dataCard, () => list.SetGroups(made), 240);
                 });
                 // Sizes arrive one by one.
                 foreach (var pair in all)
                 {
+                    if (run != loadRun) return;
                     if (pair.Item1.Disabled) continue;
                     long size = Browsers.Measure(pair.Item2.Profile, pair.Item2.What);
                     var ci = pair.Item1;
-                    Post(() => { ci.Size = size; list.SizeArrived(ci); UpdateButtons(); });
+                    Post(() => { if (run != loadRun) return; ci.Size = size; list.SizeArrived(ci); UpdateButtons(); });
                 }
                 var ext = new List<ExtensionInfo>();
                 foreach (var b in found)
                     foreach (var p in b.Profiles) ext.AddRange(Browsers.Extensions(p));
                 Post(() =>
                 {
+                    if (run != loadRun) return;
                     extensions = ext;
                     loading = false;
                     loaded = true;
-                    Host.EndBusy();
+                    Host.EndTask(loadTask);
+                    loadTask = null;
                     Transition.CrossFade(extHost, RenderExtensions, 240);
                     UpdateButtons();
                 });
             }) { IsBackground = true, Priority = ThreadPriority.BelowNormal };
             th.Start();
+        }
+
+        bool StopLoad(int run)
+        {
+            if (run != loadRun || !loading) return false;
+            loadRun++;
+            loading = false;
+            loaded = true;
+            if (loadTask != null) loadTask.Stopped();
+            Host.EndTask(loadTask);
+            loadTask = null;
+            list.Loading = false;
+            list.EmptyText = L.T("Чтение прервано. Обновить — F5", "Reading was stopped. F5 reads again");
+            foreach (var ci in groups.SelectMany(g => g.Items)) if (ci.Size < 0) ci.Size = 0;
+            list.Invalidate();
+            RenderExtensions();
+            UpdateButtons();
+            return true;
         }
 
         void RenderExtensions()
@@ -249,8 +289,8 @@ namespace Wisp
             lvExt.Sort();
             lvExt.EndUpdate();
             lvExt.Loading = false;
-            lvExt.FitLastColumn();
-            lvExt.EmptyGlyph = "\uEA86";
+            lvExt.Refit();
+            lvExt.EmptyGlyph = "@widgets";
             lvExt.EmptyText = browsers.Count == 0 ? L.T("Браузеры не найдены", "No browsers found") : L.T("Расширений нет", "No extensions");
             btnOpenExt.Enabled = lvExt.SelectedItems.Count > 0;
         }
@@ -259,7 +299,7 @@ namespace Wisp
         {
             public ExtensionInfo Ext;
             public RowKind RowKind { get { return RowKind.Normal; } }
-            public string IconPath { get { return null; } }
+            public string Sign { get { return ""; } }
             public int Dot { get { return 0; } }
             public IComparable SortKey(int column) { return column == 3 ? (IComparable)Ext.Size : null; }
         }
@@ -316,26 +356,28 @@ namespace Wisp
         void DoClean()
         {
             var targets = CheckedTargets();
-            if (targets.Count == 0 || cleaning) return;
+            if (targets.Count == 0 || cleaning || loading || !Host.CanStartOperation()) return;
             var runningNow = targets.Select(t => t.Profile.Browser).Distinct().Where(b => b.IsRunning).ToList();
             bool sensitive = targets.Any(t => t.What != BrowserData.Cache);
             if (runningNow.Count > 0)
             {
                 string names = string.Join(", ", runningNow.Select(b => b.Name).Distinct());
                 if (!ThemedDialog.Confirm(Host.Window, L.T("Закрыть браузеры", "Close browsers"),
-                        L.T("Сейчас запущены: " + names + ".\nОни будут закрыты, иначе часть данных не удалится.\nНесохранённые формы на открытых страницах пропадут.",
-                            "Running now: " + names + ".\nThey will be closed, otherwise some data cannot be removed.\nUnsaved forms on open pages will be lost."),
-                        L.T("Закрыть и очистить", "Close and clean"), "\uE74D", false))
+                        L.T("Сейчас запущены: " + names + ".\nОни будут закрыты, иначе часть данных не удалится.\nНесохранённые формы на открытых страницах пропадут." + (sensitive ? "\n\nВыбраны cookie, история или сеансы — восстановить их будет нельзя." : ""),
+                            "Running now: " + names + ".\nThey will be closed, otherwise some data cannot be removed.\nUnsaved forms on open pages will be lost." + (sensitive ? "\n\nCookies, history or sessions are selected — they cannot be restored." : "")),
+                        L.T("Закрыть и очистить", "Close and clean"), "@broom", false))
                     return;
             }
             else if (sensitive && !ThemedDialog.Confirm(Host.Window, L.T("Очистка браузеров", "Clean browsers"),
                          L.T("Выбраны cookie, история или сеансы. Восстановить их будет нельзя.\nПродолжить?",
                              "Cookies, history or sessions are selected. They cannot be restored.\nContinue?"),
-                         L.T("Очистить", "Clean"), "\uE74D", true))
+                         L.T("Очистить", "Clean"), "@broom", true))
                 return;
 
             cleaning = true;
-            Host.BeginBusy();
+            stopClean = false;
+            list.Locked = true;
+            var task = Host.BeginTask(L.T("Очистка браузеров…", "Cleaning the browsers…"), 1, 8000, () => stopClean = true);
             UpdateButtons();
             var items = groups.SelectMany(g => g.Items).Where(i => !i.Disabled).ToList();
             var all = browsers;
@@ -351,8 +393,11 @@ namespace Wisp
                 List<string> run = null;
                 try
                 {
+                    int at = 0;
                     foreach (var t in targets)
                     {
+                        if (stopClean) break;
+                        task.Progress(at++ / (float)targets.Count);
                         try { freed += Browsers.Clean(t.Profile, t.What, ref failed); } catch { failed++; }
                     }
                     foreach (var ci in items)
@@ -370,11 +415,13 @@ namespace Wisp
                     foreach (var s in sizes) { s.Item1.Size = s.Item2; list.SizeArrived(s.Item1); }
                     if (run != null) running = run;
                     cleaning = false;
-                    Host.EndBusy();
+                    list.Locked = false;
+                    if (stopClean) task.Stopped();
+                    Host.EndTask(task, failed == 0 || freed > 0);
                     UpdateButtons();
-                    string text = L.T("Браузеры очищены: ", "Browsers cleaned: ") + L.Size(freed);
-                    if (failed > 0) text += L.T(" · не удалось удалить файлов (заняты или защищены): ", " · files that could not be deleted (in use or protected): ") + failed;
-                    Host.ShowToast(text, failed > 0 ? (freed > 0 ? ToastKind.Info : ToastKind.Error) : ToastKind.Success);
+                    string text = (stopClean ? L.T("Очистка остановлена. Освобождено ", "Cleaning stopped. Freed ") : L.T("Браузеры очищены: ", "Browsers cleaned: ")) + L.Size(freed);
+                    if (failed > 0) text += L.T(" · не удалось удалить файлов (заняты или защищены): ", " · files that could not be deleted (in use or protected): ") + failed.ToString("N0", L.Culture);
+                    Host.ShowToast(text, failed > 0 ? (freed > 0 ? ToastKind.Info : ToastKind.Error) : stopClean ? ToastKind.Info : ToastKind.Success);
                 });
             }) { IsBackground = true };
             th.Start();

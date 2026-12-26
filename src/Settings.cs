@@ -24,10 +24,22 @@ namespace Wisp
         public static DateTime LastAuto = DateTime.MinValue;
         public static DateTime LastLowSpace = DateTime.MinValue;
         public static bool TrayHintShown;
+        /// <summary>Size of the interface in percent, picked in the menu (0: follows the window).</summary>
+        public static int UiSize;
+        /// <summary>The version whose "What's new" was seen (the menu marks a new one).</summary>
+        public static string NewsSeen = "";
+        /// <summary>Freed according to a journal that was cleared since: the total goes on from it.</summary>
+        public static long FreedBefore;
+        /// <summary>The letter of the drive that is cleaned; empty: every disk of this PC.</summary>
+        public static string CleanDrive = "";
+        /// <summary>Folders the person told to leave alone: neither cleaning nor the file search goes in. Replaced as a whole, never changed in place.</summary>
+        public static volatile string[] Excluded = new string[0];
         /// <summary>Per-item choices that differ from the catalog defaults (id → on/off).</summary>
         public static readonly Dictionary<string, bool> Items = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
 
         static string dir;
+        /// <summary>Another place for everything the program keeps (tests: never the real settings).</summary>
+        internal static string TestDir { set { dir = value; } }
 
         /// <summary>Raised after every save (the autostart copy mirrors the settings).</summary>
         public static Action Saved;
@@ -69,14 +81,25 @@ namespace Wisp
             }
         }
 
+        /// <summary>The file is there but could not be read: it is not written over with the defaults.</summary>
+        public static bool Unread { get; private set; }
+
         public static void Load()
         {
             string path = IniPath;
             if (!File.Exists(path)) return;
+            string[] lines = null;
+            // Held for a moment by an antivirus or a backup: read as empty, the next save would lose every choice (and the exclusions).
+            for (int i = 0; lines == null && i < 10; i++)
+                try { lines = File.ReadAllLines(path, Encoding.UTF8); }
+                catch (IOException) { System.Threading.Thread.Sleep(100); }
+                catch (UnauthorizedAccessException) { System.Threading.Thread.Sleep(100); }
+            if (lines == null) { Unread = true; return; }
             string section = "";
+            var excluded = new List<string>();
             try
             {
-                foreach (string raw in File.ReadAllLines(path, Encoding.UTF8))
+                foreach (string raw in lines)
                 {
                     string line = raw.Trim();
                     if (line.Length == 0 || line[0] == ';') continue;
@@ -84,11 +107,13 @@ namespace Wisp
                     int eq = line.IndexOf('=');
                     if (eq <= 0) continue;
                     string key = line.Substring(0, eq).Trim(), val = line.Substring(eq + 1).Trim();
-                    if (section.Equals("Items", StringComparison.OrdinalIgnoreCase)) Items[key] = val == "1";
+                    if (section.Equals("Items", StringComparison.OrdinalIgnoreCase)) lock (Items) Items[key] = val == "1";
+                    else if (section.Equals("Excluded", StringComparison.OrdinalIgnoreCase)) { if (val.Length > 0) excluded.Add(val); }
                     else Apply(key, val);
                 }
             }
             catch { }
+            Excluded = excluded.ToArray();
         }
 
         static void Apply(string key, string val)
@@ -105,6 +130,10 @@ namespace Wisp
                 case "LastAuto": LastAuto = ParseDate(val); break;
                 case "LastLowSpace": LastLowSpace = ParseDate(val); break;
                 case "TrayHintShown": TrayHintShown = val == "1"; break;
+                case "UiSize": if (int.TryParse(val, out n) && (n == 0 || n >= 85 && n <= 150)) UiSize = n; break;
+                case "NewsSeen": NewsSeen = val; break;
+                case "CleanDrive": if (val.Length == 1 && char.ToUpperInvariant(val[0]) >= 'A' && char.ToUpperInvariant(val[0]) <= 'Z') CleanDrive = val.ToUpperInvariant(); break;
+                case "FreedBefore": long freed; if (long.TryParse(val, NumberStyles.None, CultureInfo.InvariantCulture, out freed)) FreedBefore = freed; break;
             }
         }
 
@@ -119,8 +148,26 @@ namespace Wisp
             return d == DateTime.MinValue ? "" : d.ToString("o", CultureInfo.InvariantCulture);
         }
 
+        /// <summary>Written aside and put in place whole: a power cut in the middle leaves the old settings, not half a file.</summary>
+        static void Write(string path, string text)
+        {
+            string part = path + ".new";
+            try
+            {
+                File.WriteAllText(part, text, new UTF8Encoding(false));
+                if (File.Exists(path)) File.Replace(part, path, null, true);
+                else File.Move(part, path);
+            }
+            catch
+            {
+                try { File.WriteAllText(path, text, new UTF8Encoding(false)); } catch { }
+                try { File.Delete(part); } catch { }
+            }
+        }
+
         public static void Save()
         {
+            if (Unread) return;
             var sb = new StringBuilder();
             sb.AppendLine("; Wisp Cleaner settings");
             sb.AppendLine("[Settings]");
@@ -133,11 +180,17 @@ namespace Wisp
             sb.AppendLine("LastAuto=" + FormatDate(LastAuto));
             sb.AppendLine("LastLowSpace=" + FormatDate(LastLowSpace));
             sb.AppendLine("TrayHintShown=" + (TrayHintShown ? "1" : "0"));
+            sb.AppendLine("UiSize=" + UiSize);
+            sb.AppendLine("NewsSeen=" + NewsSeen);
+            sb.AppendLine("CleanDrive=" + CleanDrive);
+            sb.AppendLine("FreedBefore=" + FreedBefore.ToString(CultureInfo.InvariantCulture));
+            sb.AppendLine("[Excluded]");
+            var excluded = Excluded;
+            for (int i = 0; i < excluded.Length; i++) sb.AppendLine((i + 1) + "=" + excluded[i]);
             sb.AppendLine("[Items]");
             lock (Items)
                 foreach (var kv in Items) sb.AppendLine(kv.Key + "=" + (kv.Value ? "1" : "0"));
-            try { File.WriteAllText(IniPath, sb.ToString(), new UTF8Encoding(false)); }
-            catch { }
+            Write(IniPath, sb.ToString());
             if (Saved != null) Saved();
         }
     }

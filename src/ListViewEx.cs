@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Globalization;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -26,17 +27,24 @@ namespace Wisp
         bool Checkable { get; }
     }
 
-    /// <summary>What the list needs to draw a row: text color, icon and status dot.</summary>
+    /// <summary>Rows with a picture of their own (a program's icon) instead of a sign; the pictures are in ThemedListView.Icons.</summary>
+    interface IIconRow
+    {
+        string IconPath { get; }
+    }
+
+    /// <summary>What the list needs to draw a row: text color, sign and status dot.</summary>
     interface IRowInfo
     {
         RowKind RowKind { get; }
-        string IconPath { get; }
+        /// <summary>The sign before its name ("" = the list's own).</summary>
+        string Sign { get; }
         /// <summary>0 = none, 1 = ok (green), 2 = off (gray), 3 = problem (red), 4 = news (accent), 5 = attention (amber).</summary>
         int Dot { get; }
     }
 
     /// <summary>
-    /// Owner-drawn details ListView: themed header and rows, status dots, file icons,
+    /// Owner-drawn details ListView: themed header and rows, status dots, signs of their kinds,
     /// animated hover/selection, row flash after an action and fade-out on removal.
     /// </summary>
     class ThemedListView : ListView, IScalable
@@ -48,11 +56,35 @@ namespace Wisp
             SmallImageList = new ImageList { ImageSize = new Size(1, Theme.S(30)) };
             if (old != null) old.Dispose();
             FitLastColumn();
+            FitRows();
             if (skeleton != null && skeleton.Visible) PlaceSkeleton();
             Invalidate();
         }
 
-        public Dictionary<string, Bitmap> Icons;
+        /// <summary>A list a row or two longer than its place gives up a little air in every row, and needs no scrolling.</summary>
+        internal void FitRows()
+        {
+            if (!IsHandleCreated || SmallImageList == null || IsDisposed) return;
+            int now = SmallImageList.ImageSize.Height, want = S(30), all = Items.Count;
+            if (all > 0)
+            {
+                int more = Items[0].Bounds.Height - now, room = ClientSize.Height - HeaderBottom();
+                if (more < 0) return;
+                if (all * (want + more) > room && all * (S(26) + more) <= room) want = room / all - more;
+                else if (all * (want + more) > room)
+                {
+                    // A longer list ends with a whole row: the rows share what would be left of one. (While the border is dragged they stand as they are.)
+                    if (Page.Dragged) return;
+                    int whole = room / (want + more);
+                    if (whole > 3) want = room / whole - more;
+                }
+            }
+            if (want == now) return;
+            var old = SmallImageList;
+            SmallImageList = new ImageList { ImageSize = new Size(1, want) };
+            old.Dispose();
+        }
+
         public int DotColumn = -1;
         public string EmptyText = "";
         /// <summary>Optional large glyph drawn above EmptyText.</summary>
@@ -60,15 +92,18 @@ namespace Wisp
         public int SortColumn;
         public bool SortDesc;
         public bool[] Numeric = new bool[0];
-        public bool QuietSelection;
         /// <summary>Own animated check boxes in the first column; a click on a row toggles it.</summary>
         public bool CheckBoxesEx;
         public bool IconColumn = true;
         public bool SortEnabled = true;
         /// <summary>Glyph drawn when a row has no icon.</summary>
-        public string DefaultGlyph = "\uE7C3";
+        public string DefaultGlyph = "@file";
+        /// <summary>Pictures of rows (IIconRow), by their key; a row without one shows its sign.</summary>
+        public Dictionary<string, Bitmap> Icons;
         /// <summary>When set, columns share the width in these proportions instead of only stretching the last one.</summary>
         public float[] ColumnWeights;
+        /// <summary>A column kept for sorting and searching but not shown (weighted columns only); -1: none.</summary>
+        public int HiddenColumn = -1;
         /// <summary>Optional minimum widths (unscaled px) for weighted columns.</summary>
         public int[] ColumnMins;
         public event EventHandler CheckChanged;
@@ -85,7 +120,7 @@ namespace Wisp
         ListViewItem hoverItem;
         bool fitting;
 
-        const TextFormatFlags CellFlags =
+        internal const TextFormatFlags CellFlags =
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
             TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix;
 
@@ -112,6 +147,168 @@ namespace Wisp
         }
 
         static int S(int v) { return Theme.S(v); }
+
+        // ---------- its scroll bar ----------
+
+        SlimBar bar;
+        int BarRoom { get { return S(10); } }
+
+        protected override void OnParentChanged(EventArgs e)
+        {
+            base.OnParentChanged(e);
+            if (Parent == null || IsDisposed) return;
+            if (bar == null) bar = new SlimBar(this);
+            Parent.Controls.Add(bar);
+            bar.BringToFront();
+        }
+
+        /// <summary>How many rows, the first one shown, how many fit, a row's height.</summary>
+        void Rows(out int all, out int first, out int fit, out int height)
+        {
+            // While the list window is being made its rows are not in it yet: asked of the window, not of Items.
+            all = SendMessage(Handle, 0x1004 /* LVM_GETITEMCOUNT */, IntPtr.Zero, IntPtr.Zero).ToInt32();
+            first = SendMessage(Handle, 0x1027 /* LVM_GETTOPINDEX */, IntPtr.Zero, IntPtr.Zero).ToInt32();
+            fit = Math.Max(1, SendMessage(Handle, 0x1028 /* LVM_GETCOUNTPERPAGE */, IntPtr.Zero, IntPtr.Zero).ToInt32());
+            height = all > 0 && all == Items.Count ? Math.Max(1, Items[0].Bounds.Height) : 1;
+        }
+
+        /// <summary>The same slim bar as in the window's own lists: it stands where the rows are, and can be dragged.</summary>
+        class SlimBar : SkinControl
+        {
+            readonly ThemedListView lv;
+            readonly Tweened lit;
+            /// <summary>How far down the rows are, 0 to 1. Not eased: the rows jump at once, and a thumb gliding after them fell behind the wheel.</summary>
+            float at;
+            int count, first, fit, height, dragY, dragFirst;
+            bool dragging;
+
+            public SlimBar(ThemedListView lv)
+            {
+                this.lv = lv;
+                lit = new Tweened(Invalidate);
+                SetStyle(ControlStyles.Selectable, false);
+                Visible = false;
+                lv.SizeChanged += (s, e) => Follow();
+                lv.LocationChanged += (s, e) => Follow();
+                lv.VisibleChanged += (s, e) => Follow();
+            }
+
+            public void Follow()
+            {
+                if (IsDisposed || lv.IsDisposed || !lv.IsHandleCreated || lv.Parent != Parent) return;
+                int all, f, n, h;
+                lv.Rows(out all, out f, out n, out h);
+                int head = lv.HeaderBottom();
+                bool show = lv.Visible && all > n;
+                if (!show) { if (Visible) Visible = false; count = all; return; }
+                var r = new Rectangle(lv.Right - S(8), lv.Top + head + S(2), S(8), Math.Max(1, lv.Height - head - S(4)));
+                if (Bounds != r) Bounds = r;
+                bool other = all != count || n != fit;
+                if (!other && f == first && Visible) return;
+                count = all; first = f; fit = n; height = h;
+                at = all > n ? Math.Min(1, f / (float)(all - n)) : 0;
+                if (!Visible) { Visible = true; BringToFront(); }
+                Invalidate();
+            }
+
+            int Thumb { get { return Math.Max(S(32), (int)(Height * (float)fit / Math.Max(1, count))); } }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var p = Theme.Current;
+                var g = e.Graphics;
+                g.Clear(p.Surface);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                float w = S(4) + S(2) * lit.Value;
+                Theme.FillRound(g, Anim.Blend(p.Border, p.TextDim, lit.Value * 0.7f), new RectangleF(Width - S(1) - w, (Height - Thumb) * at, w, Thumb), w / 2);
+            }
+
+            protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); lit.To(1, 120); }
+            protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); if (!dragging) lit.To(0, 200); }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left) return;
+                float top = (Height - Thumb) * at;
+                // Beside the thumb: it comes under the pointer first.
+                if (e.Y < top || e.Y > top + Thumb) GoTo((int)Math.Round((e.Y - Thumb / 2f) / Math.Max(1, Height - Thumb) * (count - fit)));
+                dragging = true;
+                dragY = e.Y;
+                dragFirst = first;
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (dragging) GoTo(dragFirst + (int)Math.Round((e.Y - dragY) / (float)Math.Max(1, Height - Thumb) * (count - fit)));
+            }
+
+            protected override void OnMouseUp(MouseEventArgs e)
+            {
+                base.OnMouseUp(e);
+                dragging = false;
+                if (!ClientRectangle.Contains(e.Location)) lit.To(0, 200);
+            }
+
+            /// <summary>A dialog came up in the middle of a drag: there will be no button-up.</summary>
+            protected override void OnMouseCaptureChanged(EventArgs e)
+            {
+                base.OnMouseCaptureChanged(e);
+                if (!dragging || Capture) return;
+                dragging = false;
+                lit.To(0, 200);
+            }
+
+            protected override void OnMouseWheel(MouseEventArgs e) { base.OnMouseWheel(e); Wheel(e.Delta); }
+
+            /// <summary>What the wheel has turned that is not a whole row yet (a touchpad sends it in small parts).</summary>
+            float turned;
+
+            /// <summary>Windows itself does not listen to the wheel in a list without a bar of its own.</summary>
+            public void Wheel(int delta)
+            {
+                Follow();
+                if (dragging || count <= fit) { turned = 0; return; }
+                int lines = SystemInformation.MouseWheelScrollLines;
+                if (lines < 0 || lines > fit) lines = fit;   // (set to turn whole pages)
+                if (Math.Sign(delta) != Math.Sign(turned)) turned = 0;
+                turned += delta / 120f * lines;
+                int rows = (int)turned;
+                turned -= rows;
+                if (rows != 0) GoTo(first - rows);
+            }
+
+            void GoTo(int row)
+            {
+                row = Math.Max(0, Math.Min(count - fit, row));
+                if (row == first) return;
+                // All rows in one picture: Windows moves the old ones first and draws the new ones later, and the gap was
+                // seen.
+                lv.Unseen(() => SendMessage(lv.Handle, 0x1014 /* LVM_SCROLL */, IntPtr.Zero, (IntPtr)((row - first) * height)));
+                lv.Invalidate(false);
+                lv.Update();
+                Follow();
+                // In the same frame as the rows: while the wheel turns, painting would wait for a pause.
+                Update();
+            }
+        }
+
+        /// <summary>While the list counts as not shown, Windows paints nothing of it on the way (WM_SETREDRAW paints twice). The caller has it drawn afterwards.</summary>
+        void Unseen(Action act)
+        {
+            const int Style = -16, Shown = 0x10000000;
+            int style = GetWindowLongW(Handle, Style);
+            try
+            {
+                if ((style & Shown) != 0) SetWindowLongW(Handle, Style, style & ~Shown);
+                act();
+            }
+            finally
+            {
+                if ((style & Shown) != 0) SetWindowLongW(Handle, Style, GetWindowLongW(Handle, Style) | Shown);
+            }
+        }
 
         protected override void OnHandleCreated(EventArgs e)
         {
@@ -285,12 +482,13 @@ namespace Wisp
             {
                 if (ColumnWeights != null && ColumnWeights.Length == Columns.Count)
                 {
-                    int n = Columns.Count, avail = ClientSize.Width - 1;
+                    int n = Columns.Count, avail = ClientSize.Width - 1 - BarRoom;
                     var mins = new int[n];
                     var ws = new int[n];
                     int total = 0;
                     for (int i = 0; i < n; i++)
                     {
+                        if (i == HiddenColumn) continue;
                         mins[i] = S(ColumnMins != null && ColumnMins.Length == n ? ColumnMins[i] : 50);
                         ws[i] = Math.Max(mins[i], (int)(avail * ColumnWeights[i]));
                         total += ws[i];
@@ -305,23 +503,106 @@ namespace Wisp
                     int used = 0;
                     for (int i = 0; i < n - 1; i++) used += ws[i];
                     ws[n - 1] = Math.Max(mins[n - 1], avail - used);
-                    for (int i = 0; i < n; i++)
-                        if (Columns[i].Width != ws[i]) Columns[i].Width = ws[i];
+                    Share(ws);
+                    var had = new int[n];
+                    for (int i = 0; i < n; i++) had[i] = Columns[i].Width;
+                    if (had.SequenceEqual(ws)) return;
+                    // The narrowing ones first: a moment wider than the list, and Windows keeps a scroll bar nobody needs.
+                    // (Drawn once, not after every column.)
+                    Unseen(() =>
+                    {
+                        for (int i = 0; i < n; i++) if (had[i] > ws[i]) Columns[i].Width = ws[i];
+                        for (int i = 0; i < n; i++) if (had[i] < ws[i]) Columns[i].Width = ws[i];
+                    });
+                    Invalidate(true);
                     return;
                 }
                 int sum = 0;
                 for (int i = 0; i < Columns.Count - 1; i++) sum += Columns[i].Width;
-                int w = Math.Max(S(140), ClientSize.Width - sum - 1);
+                int w = Math.Max(S(140), ClientSize.Width - sum - 1 - BarRoom);
                 var last = Columns[Columns.Count - 1];
                 if (last.Width != w) last.Width = w;
             }
             finally { fitting = false; }
         }
 
+        /// <summary>How wide each column has to be to show every row whole; null until the rows are in.</summary>
+        int[] needs;
+
+        /// <summary>The rows are new: measures them, and gives the room some columns do not use to those that need it.</summary>
+        public void Refit()
+        {
+            int n = Columns.Count;
+            needs = Items.Count == 0 ? null : new int[n];
+            if (needs != null)
+            {
+                var known = new Dictionary<string, int>();
+                const TextFormatFlags Whole = CellFlags & ~TextFormatFlags.EndEllipsis;
+                for (int c = 0; c < n; c++) needs[c] = S(12) + TextDraw.MeasureText(Columns[c].Text, Theme.UiBold, Size.Empty, Whole).Width + S(24);
+                foreach (ListViewItem it in Items)
+                    for (int c = 0; c < Math.Min(n, it.SubItems.Count); c++)
+                    {
+                        string text = it.SubItems[c].Text;
+                        if (string.IsNullOrEmpty(text)) continue;
+                        int w;
+                        if (!known.TryGetValue(text, out w)) known[text] = w = TextDraw.MeasureText(text, Font, Size.Empty, Whole).Width;
+                        needs[c] = Math.Max(needs[c], TextStart(it, c) + w + S(8) + 2);
+                    }
+            }
+            FitLastColumn();
+            FitRows();
+        }
+
+        /// <summary>From the left edge of a cell to its text: the check box, the icon and the dot stand before it.</summary>
+        int TextStart(ListViewItem it, int column)
+        {
+            int x = S(12);
+            if (column == 0 && CheckBoxesEx) x += S(28);
+            if (column == 0 && IconColumn) x += S(26);
+            var info = it.Tag as IRowInfo;
+            if (column == DotColumn && info != null && info.Dot > 0) x += S(16);
+            return x;
+        }
+
+        /// <summary>Room that a column does not use goes to those whose texts are cut, the least cut ones first.</summary>
+        void Share(int[] ws)
+        {
+            if (needs == null || needs.Length != ws.Length) return;
+            var cut = Enumerable.Range(0, ws.Length).Where(i => i != HiddenColumn && needs[i] > ws[i]).OrderBy(i => needs[i] - ws[i]).ToList();
+            int spare = Enumerable.Range(0, ws.Length).Where(i => i != HiddenColumn).Sum(i => Math.Max(0, ws[i] - needs[i])), given = 0;
+            if (cut.Count == 0 || spare == 0) return;
+            var free = Enumerable.Range(0, ws.Length).Select(i => i == HiddenColumn ? 0 : Math.Max(0, ws[i] - needs[i])).ToArray();
+            foreach (int i in cut)
+            {
+                int more = Math.Min(needs[i] - ws[i], spare - given);
+                ws[i] += more;
+                given += more;
+            }
+            // Taken from each in proportion to what it has over; the last pixels from whoever still has any.
+            int left = given;
+            for (int i = 0; i < ws.Length; i++)
+            {
+                int less = Math.Min(left, (int)((long)given * free[i] / spare));
+                ws[i] -= less; free[i] -= less; left -= less;
+            }
+            for (int i = 0; i < ws.Length && left > 0; i++)
+            {
+                int less = Math.Min(left, free[i]);
+                ws[i] -= less; left -= less;
+            }
+        }
+
+        protected override void OnFontChanged(EventArgs e)
+        {
+            base.OnFontChanged(e);
+            if (needs != null) Refit();
+        }
+
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
             FitLastColumn();
+            FitRows();
             if (skeleton != null && skeleton.Visible) PlaceSkeleton();
         }
         protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); FitLastColumn(); }
@@ -375,6 +656,7 @@ namespace Wisp
             var cr = it.Tag as ICheckRow;
             if (cr == null || !cr.Checkable || cr.Checked == value) return;
             cr.Checked = value;
+            if (it == FocusedItem && Focused) Say(it.Text + ": " + (value ? L.T("отмечено", "checked") : L.T("не отмечено", "not checked")));
             float from;
             if (!chk.TryGetValue(it, out from)) from = value ? 0 : 1;
             float to = value ? 1 : 0;
@@ -383,6 +665,17 @@ namespace Wisp
                 if (t >= 1) chk.Remove(it); else chk[it] = from + (to - from) * t;
                 InvalidateRow(it);
             });
+        }
+
+        /// <summary>The ticks are painted: a screen reader is told of them in words.</summary>
+        void Say(string text)
+        {
+            try
+            {
+                AccessibilityObject.RaiseAutomationNotification(System.Windows.Forms.Automation.AutomationNotificationKind.ActionCompleted,
+                    System.Windows.Forms.Automation.AutomationNotificationProcessing.MostRecent, text);
+            }
+            catch { }
         }
 
         public void SetAllChecked(bool value)
@@ -461,7 +754,7 @@ namespace Wisp
         {
             base.OnItemSelectionChanged(e);
             // Range selections (Shift+click) change many rows at once: animating each would only cost frames.
-            if (QuietSelection || sel.Count > 24) return;
+            if (sel.Count > 24) return;
             Animate(sel, e.Item, "s", e.IsSelected ? 1 : 0, e.IsSelected ? 140 : 220);
         }
 
@@ -488,7 +781,7 @@ namespace Wisp
         public void FadeOutAndRemove(List<ListViewItem> items, Action done)
         {
             if (items.Count == 0) { if (done != null) done(); return; }
-            Anim.Run(new object(), 300, t =>
+            Anim.Run(new object(), 250, t =>
             {
                 foreach (var it in items) { fade[it] = t; InvalidateRow(it); }
             }, () =>
@@ -505,6 +798,7 @@ namespace Wisp
                         if (it.ListView == this) Items.Remove(it);
                     }
                     EndUpdate();
+                    FitRows();
                     FitLastColumn();
                 }, 200);
                 if (done != null) done();
@@ -546,19 +840,15 @@ namespace Wisp
             var p = Theme.Current;
             var g = e.Graphics;
             var r = e.Bounds;
+            if (r.Width <= 1) return;
             using (var b = new SolidBrush(p.Surface)) g.FillRectangle(b, r);
             bool sorted = SortEnabled && e.ColumnIndex == SortColumn;
             TextDraw.DrawText(g, e.Header.Text, Theme.UiBold,
                 new Rectangle(r.X + S(12), r.Y, r.Width - S(36), r.Height), sorted ? p.Text : p.TextDim, p.Surface, CellFlags);
-            if (sorted && Theme.HasGlyphs)
-                TextDraw.DrawText(g, SortDesc ? "\uE70D" : "\uE70E", Theme.GlyphSmall,
-                    new Rectangle(r.Right - S(24), r.Y, S(16), r.Height), p.Accent, p.Surface,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            if (sorted) Signs.Draw(g, SortDesc ? "@down" : "@up", new RectangleF(r.Right - S(24), r.Y, S(16), r.Height), S(Signs.Small), p.Accent);
             using (var pen = new Pen(p.Border))
             {
                 g.DrawLine(pen, r.Left, r.Bottom - 1, r.Right, r.Bottom - 1);
-                if (e.ColumnIndex < Columns.Count - 1)
-                    g.DrawLine(pen, r.Right - 1, r.Top + S(7), r.Right - 1, r.Bottom - S(7));
             }
         }
 
@@ -616,13 +906,29 @@ namespace Wisp
                 if (rowBuf != null) rowBuf.Dispose();
                 rowBuf = new RowBuffer(w, h);
             }
-            DrawRow(rowBuf.G, rowBuf.Dc, it, new Rectangle(b.X, 0, b.Width, h));
+            // Less than half of the row fits below: only specks of its icon and letters would show.
+            if (ClientSize.Height - b.Y < h / 2)
+            {
+                rowBuf.G.Clear(Theme.Current.Surface);
+                rowBuf.G.Flush(FlushIntention.Sync);
+            }
+            else DrawRow(rowBuf.G, rowBuf.Dc, it, new Rectangle(b.X, 0, b.Width, h));
             GdiBitmap.BitBlt(nm.hdc, 0, b.Y, w, h, rowBuf.Dc, 0, 0, GdiBitmap.SRCCOPY);
             m.Result = (IntPtr)0x4; // CDRF_SKIPDEFAULT
             return true;
         }
 
         RowBuffer rowBuf;
+
+        /// <summary>Draws the row at a point into nothing, for <see cref="FullText"/>.</summary>
+        internal void Look(Point at)
+        {
+            var it = GetItemAt(at.X, at.Y);
+            if (it == null) return;
+            using (var b = new Bitmap(1, 1))
+            using (var g = Graphics.FromImage(b))
+                DrawRow(g, IntPtr.Zero, it, it.Bounds);
+        }
 
         protected override void Dispose(bool disposing)
         {
@@ -705,30 +1011,38 @@ namespace Wisp
                 Theme.FillRound(g, Anim.Blend(bg, p.Accent, s), new RectangleF(S(2), r.Y + (r.Height - barH) / 2f, S(3), barH), S(1));
                 g.SmoothingMode = SmoothingMode.None;
             }
+            // The keyboard is on a row that is not selected (Tab into the list, Ctrl and an arrow).
+            if (!it.Selected && it.Focused && Focused && ShowFocusCues)
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (var path = Theme.RoundRect(new RectangleF(S(2), r.Y + S(2), ClientSize.Width - S(4), r.Height - S(4)), S(6)))
+                using (var pen = new Pen(p.Text, 1.5f)) g.DrawPath(pen, path);
+                g.SmoothingMode = SmoothingMode.None;
+            }
 
             float fd;
             fade.TryGetValue(it, out fd);
             int n = Math.Min(Columns.Count, it.SubItems.Count);
-            var textX = new int[n];
+            // (Each width is asked of Windows: once, not for every use.)
+            int[] textX = new int[n], width = new int[n];
+            for (int c = 0; c < n; c++) width[c] = Columns[c].Width;
             int left = bounds.Left;
             for (int c = 0; c < n; c++)
             {
                 textX[c] = DrawCellParts(g, it, info, c, left, r.Y, r.Height, bg, fd);
-                left += Columns[c].Width;
+                left += width[c];
             }
 
             if (textDc != IntPtr.Zero) g.Flush(FlushIntention.Sync);
             IntPtr hdc = textDc != IntPtr.Zero ? textDc : g.GetHdc();
             try
             {
-                foreach (var op in glyphOps) GdiText.Draw(hdc, op.Glyph, Theme.Glyph, op.Bounds, op.Color, GdiText.Centered);
                 left = bounds.Left;
                 for (int c = 0; c < n; c++)
                 {
-                    int right = left + Columns[c].Width;
+                    int right = left + width[c];
                     Color fg = c == 0 ? p.Text : Anim.Blend(p.Text, p.TextDim, 0.35f);
                     if (info != null && info.RowKind == RowKind.Dim) fg = p.TextDim;
-                    else if (info != null && info.RowKind == RowKind.Header) fg = c == 0 ? p.Text : p.TextDim;
                     else if (info != null && info.RowKind == RowKind.Danger) fg = p.Danger;
                     if (fd > 0) fg = Anim.Blend(fg, bg, fd);
                     var font = info != null && info.RowKind == RowKind.Header && c == 0 ? Theme.UiBold : Font;
@@ -738,7 +1052,6 @@ namespace Wisp
             }
             finally
             {
-                glyphOps.Clear();
                 if (textDc == IntPtr.Zero) g.ReleaseHdc(hdc);
                 else GdiFlush();
             }
@@ -795,18 +1108,19 @@ namespace Wisp
             static readonly Dictionary<Font, IntPtr> fonts = new Dictionary<Font, IntPtr>();
             // DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
             public const uint CellFlags = 0x0 | 0x4 | 0x20 | 0x800 | 0x8000;
-            // DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX
-            public const uint Centered = 0x1 | 0x4 | 0x20 | 0x800;
 
             public static void Draw(IntPtr hdc, string text, Font font, Rectangle r, Color c, uint flags = CellFlags)
             {
                 if (string.IsNullOrEmpty(text) || r.Width <= 0) return;
+                if (TextDraw.Looking != null) { TextDraw.Looking.See(text, font, r, ThemedListView.CellFlags); return; }
+                if (TextDraw.Cut != null && TextDraw.IsCut(text, font, r, ThemedListView.CellFlags)) TextDraw.Cut(text);
                 IntPtr hf;
                 if (!fonts.TryGetValue(font, out hf)) fonts[font] = hf = font.ToHfont();
                 IntPtr old = SelectObject(hdc, hf);
                 SetTextColor(hdc, ColorTranslator.ToWin32(c));
                 SetBkMode(hdc, 1 /* TRANSPARENT */);
-                var rc = new RECT { Left = r.Left, Top = r.Top, Right = r.Right, Bottom = r.Bottom };
+                int lift = TextDraw.Lift(font, r.Height);
+                var rc = new RECT { Left = r.Left, Top = r.Top - lift, Right = r.Right, Bottom = r.Bottom - lift };
                 DrawTextW(hdc, text, text.Length, ref rc, flags);
                 SelectObject(hdc, old);
             }
@@ -837,51 +1151,81 @@ namespace Wisp
             return b;
         }
 
-        struct GlyphOp
-        {
-            public string Glyph;
-            public Rectangle Bounds;
-            public Color Color;
-        }
-
-        /// <summary>Glyph icons of the row being drawn; they go out with its text, through GDI.</summary>
-        readonly List<GlyphOp> glyphOps = new List<GlyphOp>();
-
         void DrawIcon(Graphics g, IRowInfo info, Rectangle r, Color bg, float fadeOut)
         {
             var p = Theme.Current;
-            Bitmap bmp = null;
-            string path = info != null ? info.IconPath : null;
-            if (!string.IsNullOrEmpty(path) && Icons != null) Icons.TryGetValue(path, out bmp);
-            if (bmp != null)
+            var pictured = info as IIconRow;
+            Bitmap own;
+            if (Icons != null && pictured != null && pictured.IconPath != null && Icons.TryGetValue(pictured.IconPath, out own) && own != null)
             {
-                bmp = Scaled(bmp, r.Width);
-                g.InterpolationMode = InterpolationMode.NearestNeighbor;
-                if (fadeOut <= 0)
-                {
-                    g.DrawImage(bmp, r);
-                }
+                var pic = Scaled(own, r.Width);
+                if (fadeOut <= 0.01f) g.DrawImage(pic, r.X, r.Y, r.Width, r.Height);
                 else
-                {
                     using (var ia = new ImageAttributes())
                     {
                         ia.SetColorMatrix(new ColorMatrix { Matrix33 = 1 - fadeOut });
-                        g.DrawImage(bmp, r, 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, ia);
+                        g.DrawImage(pic, r, 0, 0, pic.Width, pic.Height, GraphicsUnit.Pixel, ia);
                     }
-                }
                 return;
             }
-            if (!Theme.HasGlyphs) return;
             bool missing = info != null && info.RowKind == RowKind.Danger;
             Color c = Anim.Blend(missing ? p.Danger : p.TextDim, bg, fadeOut);
-            glyphOps.Add(new GlyphOp { Glyph = missing ? "\uE7BA" : DefaultGlyph, Bounds = r, Color = c });
+            string sign = missing ? "@warning" : info != null && info.Sign.Length > 0 ? info.Sign : DefaultGlyph;
+            Signs.Draw(g, sign, r, r.Width, c);
+        }
+
+        [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h, int index);
+        [DllImport("user32.dll")] static extern int SetWindowLongW(IntPtr h, int index, int value);
+
+        /// <summary>
+        /// Columns that always fill the list need no scroll bar below; Windows shows one for a moment while the window
+        /// grows and then keeps it. Only when even the narrowest columns do not fit is it left.
+        /// </summary>
+        void DropWideBar()
+        {
+            const int Style = -16, WideBar = 0x00100000, TallBar = 0x00200000;
+            if (!IsHandleCreated) return;
+            // The window's own bar beside the rows (SlimBar) takes the place of the system's wide one.
+            int now = GetWindowLongW(Handle, Style);
+            if (bar != null && (now & TallBar) != 0) SetWindowLongW(Handle, Style, now & ~TallBar);
+            if (ColumnWeights == null || ColumnWeights.Length != Columns.Count) return;
+            int style = GetWindowLongW(Handle, Style);
+            if ((style & WideBar) == 0) return;
+            int least = 0;
+            for (int i = 0; i < Columns.Count; i++)
+                if (i != HiddenColumn) least += S(ColumnMins != null && ColumnMins.Length == Columns.Count ? ColumnMins[i] : 50);
+            if (least <= Width - BarRoom - 1) SetWindowLongW(Handle, Style, style & ~WideBar);
         }
 
         protected override void WndProc(ref Message m)
         {
+            // Asked for a row, Windows first paints whatever of the list waits for it: that painting is a real one, with its texts.
+            var looking = TextDraw.Looking;
+            if (looking == null) { Process(ref m); return; }
+            TextDraw.Looking = null;
+            try { Process(ref m); }
+            finally { TextDraw.Looking = looking; }
+        }
+
+        void Process(ref Message m)
+        {
+            if (m.Msg == 0x0083 /* WM_NCCALCSIZE */) DropWideBar();
             if (m.Msg == 0x204E /* WM_REFLECT | WM_NOTIFY */ && CustomDraw(ref m)) return;
             double t0 = Anim.FrameLog != null && (m.Msg == 0x000F || m.Msg == 0x0318) ? Anim.Now : 0;
-            base.WndProc(ref m);
+            if (m.Msg == 0x020A /* WM_MOUSEWHEEL */ && bar != null)
+            {
+                bar.Wheel((short)((m.WParam.ToInt64() >> 16) & 0xFFFF));
+                m.Result = IntPtr.Zero;
+            }
+            else base.WndProc(ref m);
+            // Whatever moved the rows (the wheel, a key, a new list) ends in a repaint: the bar follows.
+            if (bar != null && m.Msg == 0x000F) bar.Follow();
+            // The rows moved under a resting pointer: the highlight stays with the pointer, not with the row.
+            if ((m.Msg == 0x020A /* WM_MOUSEWHEEL */ || m.Msg == 0x0115 /* WM_VSCROLL */) && hoverItem != null)
+            {
+                var pt = PointToClient(Cursor.Position);
+                SetHover(ClientRectangle.Contains(pt) ? GetItemAt(pt.X, pt.Y) : null);
+            }
             if (t0 > 0)
             {
                 Anim.Log(string.Format(System.Globalization.CultureInfo.InvariantCulture, "P\t{0:F1}\t{1}\t{2} rows\t{3:F1} ms",
@@ -926,12 +1270,10 @@ namespace Wisp
             var p = Theme.Current;
             // Upper third of the list: close enough to the header to read as "this list", not lost in the middle.
             int y = Math.Max(HeaderBottom() + S(28), (ClientSize.Height - S(120)) / 3);
-            if (EmptyGlyph.Length > 0 && Theme.HasGlyphs)
+            if (EmptyGlyph.Length > 0)
             {
                 int gh = S(44);
-                float ink = S(36);
-                GlyphShape.Draw(g, EmptyGlyph, new PointF(ClientSize.Width / 2f, y + gh / 2f), ink,
-                    Anim.Blend(p.Surface, p.TextDim, 0.6f), ink * 0.035f);
+                Signs.Draw(g, EmptyGlyph, new PointF(ClientSize.Width / 2f, y + gh / 2f), S(Signs.Empty), Anim.Blend(p.Surface, p.TextDim, 0.6f));
                 y += gh + S(12);
             }
             TextDraw.DrawText(g, EmptyText, Font, new Rectangle(S(24), y, ClientSize.Width - S(48), S(60)),

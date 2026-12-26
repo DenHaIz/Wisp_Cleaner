@@ -1,12 +1,13 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace Wisp
 {
-    /// <summary>Rounded surface panel (8 px corners, 1 px border); children sit on the Surface color.</summary>
+    /// <summary>Rounded surface panel (10 px corners, no frame); children sit on the Surface color.</summary>
     class Card : BufferedPanel, IScalable
     {
         public string Title = "";
@@ -23,7 +24,7 @@ namespace Wisp
         public Card()
         {
             Padding = new Padding(Theme.S(1));
-            // The rounded corners and the border depend on the size: a partial repaint left old lines behind.
+            // The rounded corners depend on the size: a partial repaint left old ones behind.
             SetStyle(ControlStyles.ResizeRedraw, true);
         }
 
@@ -37,8 +38,8 @@ namespace Wisp
         {
             var p = Theme.Current;
             var g = e.Graphics;
-            // The body and the border cover everything but the corners: only those get the parent's colour.
-            int c = Theme.S(8) + 1;
+            // The body covers everything but the corners: only those get the parent's colour.
+            int c = Theme.S(10) + 1;
             using (var b = new SolidBrush(Parent != null ? Parent.BackColor : p.Bg))
             {
                 g.FillRectangle(b, 0, 0, c, c);
@@ -48,9 +49,7 @@ namespace Wisp
             }
             g.SmoothingMode = SmoothingMode.AntiAlias;
             var r = new RectangleF(0.5f, 0.5f, Width - 1, Height - 1);
-            // Rectangles with anti-aliased corners only: a whole anti-aliased card cost ~8 ms a paint at 150 %.
-            Theme.FillRoundFast(g, p.Surface, r, Theme.S(8));
-            Theme.DrawRoundFast(g, p.Border, r, Theme.S(8));
+            Theme.FillRoundFast(g, p.Surface, r, Theme.S(10));
             if (Title.Length > 0 && TitleHeight > 0)
                 TextDraw.DrawText(g, Title, Theme.HeadFont, new Rectangle(Theme.S(18), 0, Width - Theme.S(36), TitleHeight), p.Text,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
@@ -58,43 +57,106 @@ namespace Wisp
     }
 
     /// <summary>A line of text that fades in whenever it changes (footer status, hints).</summary>
-    class StatusText : SkinControl
+    class StatusText : SkinControl, ISettles
     {
-        readonly Tweened alpha;
+        readonly FlowText flow;
         public Color? ForeOverride;
         public TextFormatFlags Flags = TextLeft;
-        string previous = "";
 
-        public StatusText()
-        {
-            alpha = new Tweened(Invalidate, 1f);
-        }
+        public StatusText() { flow = new FlowText(Invalidate); }
 
-        /// <summary>Changes the text: the old one fades out as the new one fades in.</summary>
+        /// <summary>Changes the text: other words fade over, numbers flow into the new ones.</summary>
         public void SetText(string text)
         {
             text = text ?? "";
             if (text == Text) return;
-            // Only a number changed (a total, a count): swapped in place; a fade under way carries on to it.
-            if (Anim.OnlyNumbersDiffer(text, Text)) { Text = text; Invalidate(); return; }
-            // Mid-fade the line still mostly shows the old text: keep fading that one out.
-            if (alpha.Value >= 0.5f) previous = Text;
             Text = text;
-            alpha.Set(0);
-            alpha.To(1, 320);
+            flow.Set(text, IsHandleCreated && Visible);
         }
+
+        public void Settle() { flow.Settle(); }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Color pb = ParentBg;
             e.Graphics.Clear(pb);
-            Color fg = ForeOverride ?? Theme.Current.TextDim;
-            float a = alpha.Value;
-            // Out, then in: the two texts never overlap.
-            if (a < 0.5f && previous.Length > 0)
-                TextDraw.DrawText(e.Graphics, previous, Font, ClientRectangle, Anim.Blend(pb, fg, 1 - a * 2), Flags);
-            if (a > 0.5f)
-                TextDraw.DrawText(e.Graphics, Text, Font, ClientRectangle, Anim.Blend(pb, fg, (a - 0.5f) * 2), Flags);
+            flow.Draw(e.Graphics, Font, ClientRectangle, ForeOverride ?? Theme.Current.TextDim, pb, Flags);
+        }
+    }
+
+    /// <summary>
+    /// The footer's line: what runs now. It must inform without drawing the eye, so what stays the same in it stays
+    /// still ("Downloading 2 of 5 ·"), numbers flow into the new ones, and only the rest fades over into the new words, slowly and
+    /// not more often than once in a while; steps that pass quicker are never shown.
+    /// </summary>
+    class StatusLine : SkinControl
+    {
+        /// <summary>Other words come no sooner than this after the last ones (ms).</summary>
+        const int Rest = 1500;
+
+        readonly Tweened turn;
+        string old = "", pending;
+        double changedAt = -1e9;
+        bool waiting;
+
+        readonly FlowText flow;
+
+        public StatusLine() { turn = new Tweened(Invalidate, 1f); flow = new FlowText(Invalidate); }
+
+        /// <summary>at once: another page's line, not another step of the same work.</summary>
+        public void SetText(string text, bool atOnce = false)
+        {
+            text = text ?? "";
+            pending = null;
+            if (text == Text) return;
+            if (Anim.OnlyNumbersDiffer(text, Text)) { Text = text; flow.Set(text, turn.Value >= 1 && IsHandleCreated && Visible); return; }
+            double wait = atOnce && turn.Value >= 1 ? 0 : Math.Max(changedAt + (atOnce ? 0 : Rest) - Anim.Now, turn.Value < 1 ? 60 : 0);
+            if (wait > 0)
+            {
+                pending = text;
+                if (waiting) return;
+                waiting = true;
+                Anim.Delay((int)wait + 1, () =>
+                {
+                    waiting = false;
+                    if (pending != null && !IsDisposed) SetText(pending, atOnce);
+                });
+                return;
+            }
+            old = Text;
+            Text = text;
+            flow.Set(text, false);
+            changedAt = Anim.Now;
+            turn.Set(0);
+            turn.To(1, old.Length == 0 ? 360 : 620);
+        }
+
+        /// <summary>How many characters at the start are the same words in both (numbers may differ).</summary>
+        static int Same(string a, string b, out int inB)
+        {
+            string[] x = a.Split(' '), y = b.Split(' ');
+            int n = 0, la = 0;
+            inB = 0;
+            while (n < x.Length - 1 && n < y.Length - 1 && (x[n] == y[n] || Anim.OnlyNumbersDiffer(x[n], y[n]))) { la += x[n].Length + 1; inB += y[n].Length + 1; n++; }
+            return la;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            Color bg = ParentBg, fg = Theme.Current.TextDim;
+            g.Clear(bg);
+            float t = turn.Value;
+            if (t >= 1) { flow.Draw(g, Font, ClientRectangle, fg, bg, TextLeft); return; }
+            int inNew, inOld = Same(old, Text, out inNew);
+            string head = Text.Substring(0, inNew);
+            int at = head.Length == 0 ? 0 : MeasureWidth(head + "|", Font) - MeasureWidth("|", Font);
+            if (at > Width - Theme.S(60)) { at = 0; inNew = inOld = 0; head = ""; }
+            if (head.Length > 0) TextDraw.DrawText(g, head, Font, new Rectangle(0, 0, at + Theme.S(4), Height), fg, TextLeft & ~TextFormatFlags.EndEllipsis);
+            var rest = new Rectangle(at, 0, Width - at, Height);
+            // The old goes in the first third, the new takes its time.
+            if (t < 0.36f) TextDraw.DrawText(g, old.Substring(inOld), Font, rest, Anim.Blend(fg, bg, Anim.SineInOut(t / 0.36f)), TextLeft);
+            else TextDraw.DrawText(g, Text.Substring(inNew), Font, rest, Anim.Blend(bg, fg, Anim.SineInOut((t - 0.36f) / 0.64f)), TextLeft);
         }
     }
 
@@ -142,59 +204,12 @@ namespace Wisp
     }
 
     /// <summary>
-    /// Icon glyphs drawn as shapes: centred on their actual ink (a glyph's text box is not centred
-    /// on its drawing), scaled to a given size and made heavier by an outline of the same colour.
-    /// Segoe MDL2 has a single thin weight, which looked faint inside the category tiles.
-    /// </summary>
-    static class GlyphShape
-    {
-        // Shapes centred on (0,0), keyed by glyph and size.
-        static readonly Dictionary<string, GraphicsPath> cache = new Dictionary<string, GraphicsPath>();
-
-        static GraphicsPath Get(string glyph, float ink)
-        {
-            string key = glyph + "|" + Math.Round(ink * 4);
-            GraphicsPath path;
-            if (cache.TryGetValue(key, out path)) return path;
-            path = new GraphicsPath(FillMode.Winding);
-            using (var family = new FontFamily("Segoe MDL2 Assets"))
-                path.AddString(glyph, family, 0, 100f, PointF.Empty, StringFormat.GenericTypographic);
-            var b = path.GetBounds();
-            if (b.Width > 0 && b.Height > 0)
-                using (var m = new Matrix())
-                {
-                    float k = ink / Math.Max(b.Width, b.Height);
-                    m.Scale(k, k);
-                    m.Translate(-(b.X + b.Width / 2), -(b.Y + b.Height / 2));
-                    path.Transform(m);
-                }
-            cache[key] = path;
-            return path;
-        }
-
-        /// <summary>Draws the glyph so its drawing fits a square of size ink centred on c; weight thickens the lines.</summary>
-        public static void Draw(Graphics g, string glyph, PointF c, float ink, Color color, float weight)
-        {
-            if (!Theme.HasGlyphs || string.IsNullOrEmpty(glyph)) return;
-            var path = Get(glyph, ink);
-            var state = g.Save();
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.TranslateTransform(c.X, c.Y);
-            using (var b = new SolidBrush(color)) g.FillPath(b, path);
-            if (weight > 0)
-                using (var pen = new Pen(color, weight) { LineJoin = LineJoin.Round })
-                    g.DrawPath(pen, path);
-            g.Restore(state);
-        }
-    }
-
-    /// <summary>
     /// Placeholder bars with a soft light band sweeping across them, shown where a list is still
     /// loading. All placeholders share one clock, so bands on the same screen move in step.
     /// </summary>
     static class Shimmer
     {
+
         const int Period = 1500;
 
         public static Brush Make(int width, Color bg)
@@ -205,7 +220,6 @@ namespace Wisp
             float w = Math.Max(1, width);
             float band = Math.Max(Theme.S(140), w * 0.3f);
             float left = -2 * band, span = w + 4 * band;
-            // The display frame's time: the band moves the same distance every refresh.
             float phase = Anim.EaseInOut((float)(Anim.FrameNow % Period) / Period);
             float c = -band + phase * (w + 2 * band);
             var brush = new LinearGradientBrush(new RectangleF(left, 0, span, 1), bar, bar, 0f);
@@ -261,7 +275,9 @@ namespace Wisp
         public object Tag;
         public Func<string> Name, Note;
         public long Size = -1;        // -1 = not measured yet
-        public bool Checked, Warn, Disabled;
+        public bool Checked, Warn;
+        /// <summary>Cannot be ticked now (its program runs, the browser keeps it elsewhere); DisabledText says why in place of the note.</summary>
+        public bool Disabled;
         public Func<string> DisabledText;
         /// <summary>
         /// A link row instead of a check row: no check box, an "open" mark; a click calls this
@@ -271,10 +287,24 @@ namespace Wisp
         /// <summary>Shown in the size column instead of a size (link rows: the vendor).</summary>
         public string Badge;
         /// <summary>
-        /// Link rows: the badge becomes a button that calls this (e.g. "download and install"); the rest
+        /// Link rows: the badge becomes a button that calls this (e.g. "download"); the rest
         /// of the row still calls Open.
         /// </summary>
         public Action Act;
+        /// <summary>The button's caption while the mouse is over it (e.g. "cancel" on a running download); null: Badge.</summary>
+        public string HoverBadge;
+        /// <summary>The button is at least as wide as this text: a caption whose numbers change keeps its size.</summary>
+        public string BadgeTemplate;
+        /// <summary>
+        /// A link row that can also be ticked (several drivers downloaded at once): its check box ticks it,
+        /// the rest of the row still calls Open. Counted with the group's check box, like a check row.
+        /// </summary>
+        public bool Pick;
+
+        /// <summary>Has a check box (a check row, or a link row that can be ticked).</summary>
+        public bool Tickable { get { return !Disabled && (Open == null || Pick); } }
+        /// <summary>What is written beside its name.</summary>
+        public string NoteNow { get { return (Disabled && DisabledText != null ? DisabledText() : Note != null ? Note() : "") ?? ""; } }
     }
 
     class CatGroup
@@ -290,20 +320,13 @@ namespace Wisp
             get
             {
                 long s = 0;
-                foreach (var i in Items) if (i.Checked && !i.Disabled && i.Open == null && i.Size > 0) s += i.Size;
+                foreach (var i in Items) if (i.Checked && i.Tickable && i.Size > 0) s += i.Size;
                 return s;
             }
         }
 
-        public long TotalSize
-        {
-            get
-            {
-                long s = 0;
-                foreach (var i in Items) if (i.Size > 0) s += i.Size;
-                return s;
-            }
-        }
+        /// <summary>Everything found in it, ticked or not (link rows: not the program's to remove).</summary>
+        public long TotalSize { get { return Items.Where(i => i.Size > 0 && i.Open == null).Sum(i => i.Size); } }
 
         public bool Measured
         {
@@ -319,7 +342,7 @@ namespace Wisp
     /// Expandable list of groups with check boxes and sizes (the "what to clean" list). Custom
     /// painted: expanding, checking, hovering, sizes arriving and scrolling are all animated.
     /// </summary>
-    class CategoryList : SkinControl
+    class CategoryList : SkinControl, IAccessParts
     {
         public readonly List<CatGroup> Groups = new List<CatGroup>();
         public event EventHandler CheckedChanged;
@@ -327,7 +350,8 @@ namespace Wisp
         readonly Dictionary<object, float> hover = new Dictionary<object, float>();
         readonly Dictionary<object, float> check = new Dictionary<object, float>();
         readonly Dictionary<object, float> expand = new Dictionary<object, float>();
-        readonly Dictionary<object, float> sizeIn = new Dictionary<object, float>();
+        /// <summary>The sizes at the right: a new one flows out of the old one.</summary>
+        readonly Dictionary<object, FlowText> sizes = new Dictionary<object, FlowText>();
         object hoverObj;
         float scroll, scrollTarget;
         readonly object scrollKey = new object();
@@ -336,8 +360,41 @@ namespace Wisp
         int dragStartY;
         float dragStartScroll;
 
-        int GroupH { get { return S(58); } }
-        int ItemH { get { return S(38); } }
+        /// <summary>How much air the rows have: 1 all of it, 0 the least (<see cref="Fit"/>).</summary>
+        readonly Tweened air;
+        int Air(int normal, int least) { return S(least) + (int)Math.Round((S(normal) - S(least)) * air.Value); }
+
+        int GroupH { get { return Air(58, 50); } }
+        /// <summary>A narrow list: a row's note goes under its name instead of being cut beside it.</summary>
+        bool Stacked { get { return Width < Math.Max(S(620), Math.Min(S(900), widest)); } }
+        /// <summary>What the longest row takes with its note beside its name.</summary>
+        int widest;
+
+        void MeasureRows()
+        {
+            widest = 0;
+            foreach (var i in Groups.SelectMany(g => g.Items))
+            {
+                string note = i.NoteNow;
+                if (note.Length == 0) continue;
+                int end = i.Act != null ? (int)(Width - ActRect(i, 0, Width).X) + S(8) : MeasureWidth(i.Badge ?? SizeText(i.Size), Font) + S(44);
+                widest = Math.Max(widest, S(82) + MeasureWidth(i.Name(), Font) + S(10) + (i.Pick && i.Open != null ? S(22) : 0) + (i.Warn ? S(15) : 0) +
+                    MeasureWidth(note, Theme.SmallFont) + S(24) + end);
+            }
+        }
+
+        protected override void OnFontChanged(EventArgs e) { base.OnFontChanged(e); MeasureRows(); }
+
+        int ItemH { get { return Stacked ? Air(50, 44) : Air(38, 32); } }
+
+        /// <summary>A list only a little longer than its place gives up some air, and needs no scrolling. (Groups count as they will stand.)</summary>
+        void Fit(bool glide)
+        {
+            int open = Groups.Where(g => g.Expanded).Sum(g => g.Items.Count);
+            float all = Groups.Count * S(58) + open * S(Stacked ? 50 : 38) + S(4), least = Groups.Count * S(50) + open * S(Stacked ? 44 : 32) + S(4), to = 1;
+            if (Groups.Count > 0 && Height > S(80) && all > Height && least <= Height) to = Math.Max(0, (Height - least) / Math.Max(1, all - least) - 0.05f);
+            if (glide) air.To(to, 320); else air.Set(to);
+        }
 
         bool loading;
         readonly object shimmerKey = new object();
@@ -364,19 +421,155 @@ namespace Wisp
         public CategoryList()
         {
             barHover = new Tweened(Invalidate);
+            air = new Tweened(() => { ClampScroll(); Invalidate(); }, 1f);
             Cursor = Cursors.Hand;
+            UseKeyboard();
+        }
+
+        // ---------- keyboard and screen readers ----------
+
+        /// <summary>The group or item the keyboard is on.</summary>
+        object keyObj;
+
+        /// <summary>Everything the arrows reach: groups and the items of open ones.</summary>
+        List<object> Reachable()
+        {
+            var all = new List<object>();
+            foreach (var g in Groups)
+            {
+                all.Add(g);
+                if (g.Expanded) foreach (var i in g.Items) all.Add(i);
+            }
+            return all;
+        }
+
+        /// <summary>Where a group or an item is in the whole list (not scrolled).</summary>
+        RectangleF Place(object o)
+        {
+            float y = 0;
+            foreach (var g in Groups)
+            {
+                if (g == o) return new RectangleF(0, y, Width - S(10), GroupH);
+                y += GroupH;
+                float ex = Get(expand, g);
+                int idx = g.Items.IndexOf(o as CatItem);
+                if (idx >= 0) return new RectangleF(0, y + idx * ItemH, Width - S(10), ItemH);
+                y += g.Items.Count * ItemH * ex;
+            }
+            return RectangleF.Empty;
+        }
+
+        protected override bool IsInputKey(Keys key)
+        {
+            return key == Keys.Up || key == Keys.Down || key == Keys.Left || key == Keys.Right || base.IsInputKey(key);
+        }
+
+        protected override void OnGotFocus(EventArgs e)
+        {
+            base.OnGotFocus(e);
+            if (keyObj == null || !Reachable().Contains(keyObj)) keyObj = Groups.Count > 0 ? Groups[0] : null;
+        }
+
+        /// <summary>Arrows move; Right and Left open and close a group; Space ticks (or opens a link); Enter opens a group or a link, or presses the row's button.</summary>
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            var all = Reachable();
+            if (all.Count == 0 || e.Modifiers != Keys.None) { base.OnKeyDown(e); return; }
+            if (!all.Contains(keyObj))
+            {
+                // The list has changed under the keyboard: the first key only shows where it is now.
+                keyObj = all[0];
+                e.Handled = e.SuppressKeyPress = true;
+                Invalidate();
+                return;
+            }
+            int at = all.IndexOf(keyObj), to = -1;
+            var g = all[at] as CatGroup;
+            var item = all[at] as CatItem;
+            switch (e.KeyCode)
+            {
+                case Keys.Down: to = at + 1; break;
+                case Keys.Up: to = at - 1; break;
+                case Keys.PageDown: to = at + 6; break;
+                case Keys.PageUp: to = at - 6; break;
+                case Keys.Home: to = 0; break;
+                case Keys.End: to = all.Count - 1; break;
+                case Keys.Right: if (g != null && !g.Expanded) Act(Part.GroupBody, g, false); break;
+                case Keys.Left:
+                    if (item != null) to = all.IndexOf(Groups.Find(x => x.Items.Contains(item)));
+                    else if (g.Expanded) Act(Part.GroupBody, g, false);
+                    break;
+                case Keys.Space: if (!KeyRepeats) Act(g != null ? Part.GroupCheck : Part.Item, all[at], item != null && item.Pick); break;
+                case Keys.Enter: if (!KeyRepeats) Act(g != null ? Part.GroupBody : item.Act != null ? Part.Act : Part.Item, all[at], false); break;
+                default: base.OnKeyDown(e); return;
+            }
+            e.Handled = e.SuppressKeyPress = true;
+            if (to != -1 || !Reachable().Contains(keyObj))
+            {
+                keyObj = all[Math.Max(0, Math.Min(all.Count - 1, to == -1 ? at : to))];
+                var r = Place(keyObj);
+                if (r.Top < scrollTarget) ScrollTo(r.Top);
+                else if (r.Bottom > scrollTarget + Height) ScrollTo(r.Bottom - Height);
+                AccessibilityNotifyClients(AccessibleEvents.Focus, all.IndexOf(keyObj));
+            }
+            Invalidate();
+        }
+
+        public override AccessibleRole AccessRole { get { return AccessibleRole.Outline; } }
+        public override string AccessName { get { return Groups.Count == 0 ? EmptyText : ""; } }
+        public int PartCount { get { return Reachable().Count; } }
+        public int PartFocused { get { return Reachable().IndexOf(keyObj); } }
+        public AccessibleRole PartRole(int i)
+        {
+            var item = Reachable()[i] as CatItem;
+            return item == null ? AccessibleRole.OutlineItem : item.Tickable || item.Disabled ? AccessibleRole.CheckButton : AccessibleRole.Link;
+        }
+
+        public string PartName(int i)
+        {
+            object o = Reachable()[i];
+            var g = o as CatGroup;
+            if (g != null) return g.Name() + ", " + g.Desc();
+            var item = (CatItem)o;
+            string note = item.NoteNow;
+            return item.Name() + (string.IsNullOrEmpty(note) ? "" : ", " + note) + (string.IsNullOrEmpty(item.Badge) ? "" : ", " + item.Badge);
+        }
+
+        public Rectangle PartRect(int i)
+        {
+            var r = Place(Reachable()[i]);
+            r.Y -= scroll;
+            return r.Bottom <= 0 || r.Top >= Height ? Rectangle.Empty : Rectangle.Round(r);
+        }
+
+        public AccessibleStates PartState(int i)
+        {
+            object o = Reachable()[i];
+            var g = o as CatGroup;
+            if (g != null) return g.Expanded ? AccessibleStates.Expanded : AccessibleStates.Collapsed;
+            var it = (CatItem)o;
+            return it.Disabled ? AccessibleStates.Unavailable : it.Checked ? AccessibleStates.Checked : AccessibleStates.None;
+        }
+
+        public void PartDo(int i)
+        {
+            object o = Reachable()[i];
+            var item = o as CatItem;
+            Act(item == null ? Part.GroupBody : Part.Item, o, item != null && item.Pick);
         }
 
         public void SetGroups(IEnumerable<CatGroup> groups)
         {
             Groups.Clear();
             Groups.AddRange(groups);
+            MeasureRows();
             hover.Clear();
             check.Clear();
             expand.Clear();
-            sizeIn.Clear();
+            sizes.Clear();
             hoverObj = null;
             hoverAct = null;
+            keyObj = null;
             foreach (var g in Groups)
             {
                 expand[g] = g.Expanded ? 1 : 0;
@@ -384,14 +577,27 @@ namespace Wisp
             }
             scroll = scrollTarget = 0;
             loading = false;
+            Fit(false);
             Invalidate();
         }
 
-        /// <summary>Call after an item's Size changed; the size fades in.</summary>
+        /// <summary>Call after an item's Size changed: the new size flows in.</summary>
         public void SizeArrived(CatItem item)
         {
-            var it = item;
-            Anim.Run(Tuple.Create(this, (object)it, "sz"), 420, t => { sizeIn[it] = t; Invalidate(); });
+            InvalidateRow(item);
+            InvalidateRow(Groups.Find(g => g.Items.Contains(item)));
+        }
+
+        void DrawSize(Graphics g, object row, string text, Font f, RectangleF r, Color c, Color back)
+        {
+            FlowText t;
+            if (!sizes.TryGetValue(row, out t))
+            {
+                sizes[row] = t = new FlowText(() => InvalidateRow(row));
+                t.Set(text, false);
+            }
+            else t.Set(text, IsHandleCreated && Visible);
+            t.Draw(g, f, Rectangle.Round(r), c, back, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
         }
 
         public void RefreshChecks()
@@ -405,7 +611,6 @@ namespace Wisp
             float from;
             if (!check.TryGetValue(i, out from)) from = 0;
             float to = i.Checked ? 1 : 0;
-            if (Math.Abs(from - to) < 0.001f) return;
             var it = i;
             Anim.Run(Tuple.Create(this, (object)it, "c"), to > from ? 260 : 160, t => { check[it] = from + (to - from) * t; Invalidate(); });
         }
@@ -466,6 +671,8 @@ namespace Wisp
 
         float MaxScroll { get { return Math.Max(0, ContentHeight - Height); } }
 
+        protected override void OnResize(EventArgs e) { base.OnResize(e); Fit(false); ClampScroll(); }
+
         void ClampScroll()
         {
             float max = MaxScroll;
@@ -476,10 +683,32 @@ namespace Wisp
         void ScrollTo(float target)
         {
             scrollTarget = Math.Max(0, Math.Min(MaxScroll, target));
-            // A spring that follows the target: fast wheel turns glide instead of surging and stopping on
-            // every notch, as a tween restarted per notch did.
-            Anim.Follow(scrollKey, () => scroll, v => { scroll = v; Invalidate(); }, () => scrollTarget);
+            if (Math.Abs(scrollTarget - scroll) < 0.5f) return;
+            // Rows slide away from under a resting pointer: none is lit on the way, the one it ends on is.
+            SetHover(null);
+            SetHoverAct(null);
+            Anim.Follow(scrollKey, () => scroll, v =>
+            {
+                scroll = v;
+                Invalidate();
+                if (Math.Abs(v - scrollTarget) < 0.01f) HoverAgain();
+            }, () => scrollTarget);
         }
+
+        /// <summary>The rows moved, not the pointer: lights what is under it now.</summary>
+        void HoverAgain()
+        {
+            if (!pointerIn || dragging || !IsHandleCreated || !Visible) return;
+            var pt = PointToClient(Cursor.Position);
+            object o = null;
+            var part = ClientRectangle.Contains(pt) && pt.X < Width - S(12) ? HitTest(pt, out o) : Part.None;
+            var under = o as CatItem;
+            if (under != null && under.Disabled) o = null;
+            SetHover(o);
+            SetHoverAct(part == Part.Act ? o : null);
+        }
+
+        bool pointerIn;
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
@@ -523,8 +752,9 @@ namespace Wisp
         /// <summary>The button of a row with an Act: its caption (Badge) in a pill at the right end of the row.</summary>
         RectangleF ActRect(CatItem item, float y, int w)
         {
-            float bw = MeasureWidth(item.Badge ?? "", Font) + S(24);
-            return new RectangleF(w - S(32) - bw, y + S(6), bw, ItemH - S(12));
+            float bw = Math.Max(Math.Max(MeasureWidth(item.Badge ?? "", Font), item.HoverBadge != null ? MeasureWidth(item.HoverBadge, Font) : 0),
+                                item.BadgeTemplate != null ? MeasureWidth(item.BadgeTemplate, Font) : 0) + S(24);
+            return new RectangleF(w - S(32) - bw, y + (ItemH - S(26)) / 2, bw, S(26));
         }
 
         object hoverAct;
@@ -557,6 +787,7 @@ namespace Wisp
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            pointerIn = true;
             if (dragging)
             {
                 var tr = ThumbRect();
@@ -573,8 +804,8 @@ namespace Wisp
             barHover.To(onBar ? 1 : 0, onBar ? 120 : 260);
             object o = null;
             var part = onBar ? Part.None : HitTest(e.Location, out o);
-            var item = o as CatItem;
-            if (item != null && item.Disabled) o = null;
+            var under = o as CatItem;
+            if (under != null && under.Disabled) o = null;
             SetHover(o);
             SetHoverAct(part == Part.Act ? o : null);
             Cursor = o != null ? Cursors.Hand : Cursors.Default;
@@ -583,6 +814,7 @@ namespace Wisp
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
+            pointerIn = false;
             SetHover(null);
             SetHoverAct(null);
             if (!dragging) barHover.To(0, 260);
@@ -607,31 +839,42 @@ namespace Wisp
             }
             object o;
             var part = HitTest(e.Location, out o);
+            if (o != null) keyObj = o;
+            if (CanSelect && !Focused) Focus();
+            Act(part, o, e.X < S(78));
+        }
+
+        /// <summary>A click (or a key) on a part of the list; onCheck: on the check box of a row that can also be opened.</summary>
+        void Act(Part part, object o, bool onCheck)
+        {
             var g = o as CatGroup;
             var item = o as CatItem;
+            if (item != null && item.Disabled) return;
             if (part == Part.Act && item != null)
             {
                 item.Act();
                 return;
             }
-            if (part == Part.Item && item != null && item.Open != null)
+            // A link row that can be ticked: its check box ticks it, the rest of the row opens.
+            if (part == Part.Item && item != null && item.Open != null && !(item.Pick && onCheck))
             {
                 item.Open();
                 return;
             }
-            if (part == Part.GroupCheck && g != null && !g.Items.Exists(i => i.Open == null && !i.Disabled)) part = Part.GroupBody;
+            if (part == Part.GroupCheck && g != null && !g.Items.Exists(i => i.Tickable)) part = Part.GroupBody;
             if (Locked && (part == Part.GroupCheck || part == Part.Item)) return;
             if (part == Part.GroupCheck && g != null)
             {
                 bool all = true;
-                foreach (var i in g.Items) if (!i.Disabled && !i.Checked) all = false;
-                foreach (var i in g.Items) if (!i.Disabled) { i.Checked = !all; AnimateCheck(i); }
+                foreach (var i in g.Items) if (i.Tickable && !i.Checked) all = false;
+                foreach (var i in g.Items) if (i.Tickable) { i.Checked = !all; AnimateCheck(i); }
                 if (CheckedChanged != null) CheckedChanged(this, EventArgs.Empty);
             }
             else if (part == Part.GroupBody && g != null)
             {
                 g.Expanded = !g.Expanded;
                 Animate(expand, g, "e", g.Expanded ? 1 : 0, 320, Anim.EaseInOut);
+                Fit(true);
                 if (g.Expanded)
                 {
                     // Bring the opened group into view once it has grown.
@@ -645,7 +888,7 @@ namespace Wisp
                     });
                 }
             }
-            else if (part == Part.Item && item != null && !item.Disabled)
+            else if (part == Part.Item && item != null)
             {
                 item.Checked = !item.Checked;
                 AnimateCheck(item);
@@ -663,6 +906,15 @@ namespace Wisp
             }
         }
 
+        /// <summary>A dialog came up in the middle of a drag: there will be no button-up.</summary>
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (!dragging || Capture) return;
+            dragging = false;
+            Invalidate();
+        }
+
         // ---------- painting ----------
 
         protected override void OnPaint(PaintEventArgs e)
@@ -674,14 +926,12 @@ namespace Wisp
             if (Groups.Count == 0)
             {
                 if (loading) PaintSkeleton(g, bg);
-                else if (EmptyGlyph.Length > 0 && Theme.HasGlyphs)
+                else if (EmptyGlyph.Length > 0)
                 {
-                    // Accent tile with the glyph, the text under it, both in the middle of the list.
-                    int tile = S(64), top = (Height - tile - S(16) - S(40)) / 2;
+                    // The glyph with the text under it, both in the middle of the list.
+                    int tile = S(48), top = (Height - tile - S(16) - S(40)) / 2;
                     g.SmoothingMode = SmoothingMode.AntiAlias;
-                    var box = new RectangleF((Width - tile) / 2f, top, tile, tile);
-                    Theme.FillRound(g, Anim.Blend(p.SurfaceAlt, p.Accent, 0.16f), box, S(16));
-                    GlyphShape.Draw(g, EmptyGlyph, new PointF(box.X + tile / 2f, box.Y + tile / 2f), S(28), p.Accent, Math.Max(0.8f, S(1) * 1.1f));
+                    Signs.Draw(g, EmptyGlyph, new PointF(Width / 2f, top + tile / 2f), S(Signs.Empty), p.TextDim);
                     TextDraw.DrawText(g, EmptyText, Font, new Rectangle(S(16), top + tile + S(16), Width - S(32), S(40)), p.TextDim,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
                     g.SmoothingMode = SmoothingMode.None;
@@ -706,19 +956,22 @@ namespace Wisp
                 {
                     var state = g.Save();
                     g.SetClip(new RectangleF(0, y, Width, block));
-                    for (int i = 0; i < grp.Items.Count; i++)
+                    TextDraw.Clipped = ex < 1;
+                    try
                     {
-                        float iy = (float)Math.Round(y + i * ItemH - (1 - ex) * S(10));
-                        if (iy + ItemH < Math.Max(0, clip.Top) || iy > Math.Min(Height, clip.Bottom)) continue;
-                        // Text is drawn by GDI, which ignores the clip above: rows below the opening block are skipped.
-                        if (iy >= y + block) break;
-                        PaintItem(g, grp.Items[i], iy, w, bg, ex);
+                        for (int i = 0; i < grp.Items.Count; i++)
+                        {
+                            float iy = (float)Math.Round(y + i * ItemH - (1 - ex) * S(10));
+                            if (iy + ItemH < Math.Max(0, clip.Top) || iy > Math.Min(Height, clip.Bottom)) continue;
+                            PaintItem(g, grp.Items[i], iy, w, bg, ex);
+                        }
                     }
+                    finally { TextDraw.Clipped = false; }
                     g.Restore(state);
                 }
                 y += block;
                 if (gi < Groups.Count - 1)
-                    using (var pen = new Pen(p.Border)) g.DrawLine(pen, S(16), (int)y, w - S(6), (int)y);
+                    using (var pen = new Pen(Anim.Blend(bg, p.Border, 0.6f))) g.DrawLine(pen, S(16), (int)y, w - S(6), (int)y);
             }
 
             var tr = ThumbRect();
@@ -737,17 +990,16 @@ namespace Wisp
             g.SmoothingMode = SmoothingMode.AntiAlias;
             int w = Width - S(10);
             using (var b = Shimmer.Make(Width, bg))
-            using (var pen = new Pen(p.Border))
+            using (var pen = new Pen(Anim.Blend(bg, p.Border, 0.6f)))
             {
                 int y = 0;
                 for (int i = 0; y < Height; i++)
                 {
                     float cy = y + GroupH / 2f;
                     Shimmer.Tile(g, b, new RectangleF(S(18), cy - S(9), S(18), S(18)), S(4));
-                    Shimmer.Tile(g, b, new RectangleF(S(48), cy - S(17), S(34), S(34)), S(8));
-                    float room = Math.Max(S(60), w - S(96) - S(170));
-                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(14), room * (0.28f + 0.3f * Shimmer.Vary(i, 0)), S(12)));
-                    Shimmer.Bar(g, b, new RectangleF(S(96), y + S(35), room * (0.45f + 0.4f * Shimmer.Vary(i, 1)), S(9)));
+                    float room = Math.Max(S(60), w - S(84) - S(170));
+                    Shimmer.Bar(g, b, new RectangleF(S(48), y + S(14), room * (0.28f + 0.3f * Shimmer.Vary(i, 0)), S(12)));
+                    Shimmer.Bar(g, b, new RectangleF(S(48), y + S(35), room * (0.45f + 0.4f * Shimmer.Vary(i, 1)), S(9)));
                     Shimmer.Bar(g, b, new RectangleF(w - S(40) - S(64), cy - S(6), S(64), S(12)));
                     y += GroupH;
                     if (y < Height) g.DrawLine(pen, S(16), y, w - S(6), y);
@@ -769,6 +1021,7 @@ namespace Wisp
             if (h > 0.01f)
                 Theme.FillRound(g, Anim.Blend(bg, p.Hover, h * 0.55f), new RectangleF(S(6), y + S(4), w - S(6), GroupH - S(8)), S(6));
             Color rowBg = Anim.Blend(bg, p.Hover, h * 0.55f);
+            if (grp == keyObj && FocusRing) DrawFocus(g, new RectangleF(S(6), y + S(4), w - S(6), GroupH - S(8)), S(6));
 
             // group check box: all / some / none of the enabled items
             int on = 0, total = 0;
@@ -777,34 +1030,32 @@ namespace Wisp
             foreach (var i in grp.Items)
             {
                 if (i.Open != null) links = true;
-                if (i.Disabled || i.Open != null) continue;
+                if (!i.Tickable) continue;
                 total++;
                 if (i.Checked) on++;
                 sum += Get(check, i);
             }
             bool partial = on > 0 && on < total;
             float value = total > 0 ? sum / total : 0;
-            bool linkGroup = links && total == 0;
+            bool linkGroup = links && total == 0 && !grp.Items.Exists(i => i.Disabled);
             if (linkGroup) value = 0.6f;
             else CheckMark.Draw(g, new RectangleF(S(18), y + (GroupH - S(18)) / 2f, S(18), S(18)), partial ? 1 : value, partial, h, total > 0, rowBg);
 
-            // icon tile
-            var tile = new RectangleF(S(48), y + (GroupH - S(36)) / 2f, S(36), S(36));
-            Theme.FillRound(g, Anim.Blend(p.SurfaceAlt, p.Accent, 0.12f + 0.1f * value), tile, S(9));
-            float ink = S(18);
-            GlyphShape.Draw(g, grp.Glyph, new PointF(tile.X + tile.Width / 2, tile.Y + tile.Height / 2), ink,
-                Anim.Blend(p.TextDim, p.Accent, 0.35f + 0.65f * value), Math.Max(0.8f, ink * 0.055f));
-
-            int tx = S(96);
-            int sizeW = S(110);
-            var titleR = new Rectangle(tx, (int)y + S(10), w - tx - sizeW - S(40), S(20));
-            TextDraw.DrawText(g, grp.Name(), Theme.UiBold, titleR, p.Text, TextLeft);
-            TextDraw.DrawText(g, grp.Desc(), Theme.SmallFont, new RectangleF(tx, y + S(30), titleR.Width, S(18)), p.TextDim, TextLeft);
+            // icon
+            Signs.Draw(g, grp.Glyph, new PointF(S(60), y + GroupH / 2f), S(Signs.InTile), p.TextDim);
 
             bool measured = grp.Measured;
-            string size = linkGroup ? "" : (measured ? SizeText(grp.CheckedSize) : "…");
-            TextDraw.DrawText(g, size, Theme.UiBold, new RectangleF(w - sizeW - S(40), y, sizeW, GroupH),
-                on == 0 ? p.TextDim : p.Text, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            // Download rows: a size only once something with a known size is ticked (vendors rarely tell it).
+            bool picks = grp.Items.Exists(i => i.Pick);
+            string size = linkGroup || (picks && grp.CheckedSize == 0) ? "" : (measured ? SizeText(on == 0 ? grp.TotalSize : grp.CheckedSize) : "…");   // (nothing ticked: what there is, in grey)
+            int tx = S(84);
+            int sizeW = size.Length == 0 ? 0 : Math.Max(MeasureWidth(size, Theme.UiBold), MeasureWidth("888,8\u00A0МБ", Theme.UiBold)) + S(12);
+            float ty = y - (S(58) - GroupH) / 2f;   // (the two lines stay together in the middle)
+            var titleR = new Rectangle(tx, (int)ty + S(10), w - tx - sizeW - S(40), S(20));
+            TextDraw.DrawText(g, grp.Name(), Theme.UiBold, titleR, p.Text, TextLeft);
+            TextDraw.DrawText(g, grp.Desc(), Theme.SmallFont, new RectangleF(tx, ty + S(30), titleR.Width, S(18)), p.TextDim, TextLeft);
+
+            DrawSize(g, grp, size, Theme.UiBold, new RectangleF(w - sizeW - S(40), y, sizeW, GroupH), Anim.Blend(p.TextDim, p.Text, Math.Min(1, sum)), rowBg);
 
             // chevron rotates from "right" to "down" as the group opens
             var c = new PointF(w - S(18), y + GroupH / 2f);
@@ -825,37 +1076,48 @@ namespace Wisp
             if (h > 0.01f)
                 Theme.FillRound(g, Anim.Blend(bg, p.Hover, h * 0.5f), new RectangleF(S(40), y + S(3), w - S(40), ItemH - S(6)), S(6));
             Color rowBg = Anim.Blend(bg, p.Hover, h * 0.5f);
-            Color text = item.Disabled ? Anim.Blend(p.TextDim, bg, 0.3f) : p.Text;
-            text = Anim.Blend(bg, text, ex);
+            if (item == keyObj && FocusRing) DrawFocus(g, new RectangleF(S(40), y + S(3), w - S(40), ItemH - S(6)), S(6));
+            Color text = Anim.Blend(bg, item.Disabled ? p.TextDim : p.Text, ex);
 
-            if (item.Open != null)
-                GlyphShape.Draw(g, "\uE8A7", new PointF(S(60), y + ItemH / 2f), S(14),
-                    Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.55f + 0.45f * h), ex), Math.Max(0.6f, S(1) * 0.8f));
+            if (!item.Tickable && !item.Disabled)
+                Signs.Draw(g, "@open", new PointF(S(60), y + ItemH / 2f), S(Signs.InText), Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.55f + 0.45f * h), ex));
             else
-                CheckMark.Draw(g, new RectangleF(S(52), y + (ItemH - S(16)) / 2f, S(16), S(16)), Get(check, item), false, h, !item.Disabled, rowBg);
+                CheckMark.Draw(g, new RectangleF(S(52), y + (ItemH - S(16)) / 2f, S(16), S(16)), item.Disabled ? 0 : Get(check, item), false, h, !item.Disabled, rowBg);
             int x = S(82);
             string name = item.Name();
-            int sizeW = S(110);
+            string size = item.Disabled ? "" : item.Badge ?? SizeText(item.Size);
+            // (Room for the widest size: the words before it do not get cut anew when it arrives.)
+            int sizeW = Math.Max(MeasureWidth(size, Font), size.Length > 0 ? MeasureWidth("888,8\u00A0МБ", Font) : 0) + S(4);
             RectangleF act = RectangleF.Empty;
             if (item.Act != null && !item.Disabled)
             {
                 act = ActRect(item, y, w);
-                sizeW = Math.Max(sizeW, (int)(w - act.X) - S(40) + S(8));
+                sizeW = (int)(w - act.X) - S(40) + S(8);
             }
-            int maxName = w - x - sizeW - S(48);
-            TextDraw.DrawText(g, name, Font, new RectangleF(x, y, maxName, ItemH), text, TextLeft);
+            int maxName = w - x - sizeW - S(52);
+            string note = item.NoteNow;
+            bool under = Stacked && note.Length > 0;
+            float uy = y - (S(50) - ItemH) / 2f, ny = under ? uy + S(5) : y, nh = under ? S(20) : ItemH;
+            if (under)
+                TextDraw.DrawText(g, note, Theme.SmallFont, new RectangleF(x, uy + S(25), maxName, S(19)), Anim.Blend(bg, p.TextDim, ex), TextLeft);
+            TextDraw.DrawText(g, name, Font, new RectangleF(x, ny, maxName, nh), text, TextLeft);
             x += Math.Min(maxName, MeasureWidth(name, Font)) + S(10);
+            if (item.Pick && item.Open != null && x < w - sizeW - S(52))
+            {
+                // The rest of the row opens the driver's page: the link mark says so, brighter under the mouse.
+                Signs.Draw(g, "@open", new PointF(x + S(6), ny + nh / 2f), S(Signs.Small), Anim.Blend(bg, Anim.Blend(p.TextDim, p.Accent, 0.4f + 0.6f * h), ex * (0.55f + 0.45f * h)));
+                x += S(12) + S(10);
+            }
             if (item.Warn)
             {
                 int d = S(7);
-                using (var b = new SolidBrush(Anim.Blend(bg, p.Warning, ex)))
-                    g.FillEllipse(b, x, y + (ItemH - d) / 2f, d, d);
+                using (var b = new SolidBrush(Anim.Blend(bg, p.Amber, ex)))
+                    g.FillEllipse(b, x, ny + (nh - d) / 2f, d, d);
                 x += d + S(8);
             }
-            string note = item.Disabled && item.DisabledText != null ? item.DisabledText() : (item.Note != null ? item.Note() : "");
-            if (!string.IsNullOrEmpty(note) && x < w - sizeW - S(48))
-                TextDraw.DrawText(g, note, Theme.SmallFont, new RectangleF(x, y, w - sizeW - S(48) - x, ItemH),
-                    Anim.Blend(bg, p.TextDim, ex * 0.9f), TextLeft);
+            if (!under && note.Length > 0 && x < w - sizeW - S(52))
+                TextDraw.DrawText(g, note, Theme.SmallFont, new RectangleF(x, y, w - sizeW - S(52) - x, ItemH),
+                    Anim.Blend(bg, p.TextDim, ex), TextLeft);
 
             if (!act.IsEmpty)
             {
@@ -868,21 +1130,120 @@ namespace Wisp
                     using (var pen = new Pen(Anim.Blend(bg, Anim.Blend(p.Border, p.Accent, 0.55f + 0.45f * ha), ex), Math.Max(1f, S(1))))
                         g.DrawPath(pen, path);
                 }
-                TextDraw.DrawText(g, item.Badge ?? "", Font, Rectangle.Round(act), Anim.Blend(bg, Anim.Blend(p.Accent, p.Text, ha * 0.5f), ex),
+                TextDraw.DrawText(g, (item.HoverBadge != null && ha > 0.5f ? item.HoverBadge : item.Badge) ?? "", Font, Rectangle.Round(act), Anim.Blend(bg, Anim.Blend(p.AccentInk, p.Text, ha * 0.5f), ex),
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
             }
-            else if (!item.Disabled)
+            else
             {
-                float a = item.Size < 0 ? 0.6f : (sizeIn.ContainsKey(item) ? sizeIn[item] : 1f);
-                Color sc = item.Checked ? Anim.Blend(p.TextDim, p.Text, 0.6f) : p.TextDim;
-                TextDraw.DrawText(g, item.Badge ?? SizeText(item.Size), Font, new RectangleF(w - sizeW - S(40), y, sizeW, ItemH),
-                    Anim.Blend(bg, sc, a * ex), TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+                Color sc = Anim.Blend(p.TextDim, p.Text, 0.6f * Get(check, item));
+                DrawSize(g, item, size, Font, new RectangleF(w - sizeW - S(40), y, sizeW, ItemH), Anim.Blend(bg, sc, ex), Anim.Blend(bg, rowBg, ex));
             }
             g.SmoothingMode = SmoothingMode.None;
         }
     }
 
     // ---------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// How much of the drive that is cleaned is free: a line of words and a thin scale under it. With more than one
+    /// disk in the PC it is a button, too: it opens the list of them.
+    /// </summary>
+    class DriveLine : SkinControl, ISettles
+    {
+        readonly Tweened used, hover, press;
+        readonly FlowText words;
+        long free = -1, total;
+        bool many;
+
+        public DriveLine()
+        {
+            used = new Tweened(Invalidate);
+            hover = new Tweened(Invalidate);
+            press = new Tweened(Invalidate);
+            words = new FlowText(Invalidate);
+            UseKeyboard();
+            TabStop = false;
+        }
+
+        public override string AccessName { get { return words.Text; } }
+        public override AccessibleRole AccessRole { get { return many ? AccessibleRole.ButtonMenu : AccessibleRole.StaticText; } }
+
+        /// <summary>There is a drive to choose.</summary>
+        public bool Many { get { return many; } }
+
+        /// <summary>Reads the drives again (root: "D:\\", or "" for all of them); the scale moves to the new share.</summary>
+        public void Read(string root)
+        {
+            var all = Drives.All();
+            many = all.Count > 1 || root.Length > 0 && !all.Exists(d => d.Root == root);
+            TabStop = many;
+            Cursor = many && Enabled ? Cursors.Hand : Cursors.Default;
+            var mine = all.Where(d => root.Length == 0 || d.Root == root).ToList();
+            total = mine.Sum(d => d.Total);
+            free = mine.Count == 0 ? -1 : mine.Sum(d => d.Free);
+            string text;
+            if (mine.Count == 0) text = root.Length == 0 ? "" : string.Format(L.T("Диск {0} не подключён", "Drive {0} is not connected"), root.Substring(0, 1));
+            else if (mine.Count == 1) text = string.Format(L.T("Диск {0}: свободно {1} из {2}", "Drive {0}: {1} free of {2}"), mine[0].Root.Substring(0, 1), L.Size(free), L.Size(total));
+            else text = string.Format(L.T("Все диски ({0}): свободно {1} из {2}", "All drives ({0}): {1} free of {2}"), mine.Count > 3 ? mine.Count.ToString() : string.Join(", ", mine.Select(d => d.Root.Substring(0, 1))), L.Size(free), L.Size(total));
+            bool shown = IsHandleCreated && Visible;
+            words.Set(text, shown);
+            float share = free < 0 || total <= 0 ? 0 : 1 - free / (float)total;
+            if (shown) used.To(share, 700); else used.Set(share);
+            Invalidate();
+        }
+
+        public void Settle() { words.Settle(); used.Set(used.Goal); }
+
+        protected override void OnEnabledChanged(EventArgs e)
+        {
+            base.OnEnabledChanged(e);
+            Cursor = many && Enabled ? Cursors.Hand : Cursors.Default;
+            if (!Enabled) { hover.To(0, 160); press.Set(0); }
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); if (many) hover.To(1, 120); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover.To(0, 200); press.To(0, 120); }
+        protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (many && e.Button == MouseButtons.Left) press.To(1, 70); }
+        protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); press.To(0, 160); }
+        public override void Press() { if (many) base.Press(); }
+
+        /// <summary>The height of the line of words, and where it ends.</summary>
+        public int LineHeight { get { return Height - S(6) - S(6); } }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var p = Theme.Current;
+            var g = e.Graphics;
+            Color bg = ParentBg;
+            g.Clear(bg);
+            if (words.Text.Length == 0) return;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            int bar = S(6), line = LineHeight, arrow = many ? S(18) : 0;
+            float h = hover.Value;
+            Color under = Anim.Blend(Anim.Blend(bg, p.Hover, h * 0.8f), p.Pressed, press.Value * 0.6f);
+            if (many)
+            {
+                // As wide as its words: a button that says it is one by the arrow, and lights up under the mouse.
+                float w = Math.Min(Width, words.Width(Font) + arrow + S(20));
+                var pill = new RectangleF((Width - w) / 2, 0, w, line);
+                if (h > 0.01f) Theme.FillRound(g, under, pill, S(6));
+                if (FocusRing) DrawFocus(g, pill, S(6));
+                float k = S(4), cx = pill.Right - S(10) - k, cy = line / 2f;
+                using (var pen = new Pen(Anim.Blend(p.TextDim, p.Text, h), Math.Max(1.4f, S(2) * 0.8f)) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                    if (Enabled) g.DrawLines(pen, new[] { new PointF(cx - k, cy - k / 2), new PointF(cx, cy + k / 2), new PointF(cx + k, cy - k / 2) });
+            }
+            words.Draw(g, Font, new Rectangle(S(4), 0, Width - S(8) - arrow, line), Anim.Blend(p.TextDim, p.Text, many ? h : 0), under, TextCenter | TextFormatFlags.EndEllipsis);
+            if (free < 0) return;
+            var r = new RectangleF(0.5f, Height - bar - 1, Width - 1, bar);
+            Theme.FillRound(g, Anim.Blend(bg, p.IsDark ? p.SurfaceAlt : p.Pressed, 0.9f), r, bar / 2f);
+            // Nearly full: amber, then red.
+            float share = 1 - free / (float)Math.Max(1, total);
+            Color c = share > 0.95f ? p.Danger : share > 0.88f ? p.Amber : p.Accent;
+            float full = Math.Max(bar, r.Width * Math.Max(0, Math.Min(1, used.Value)));
+            Theme.FillRound(g, c, new RectangleF(r.X, r.Y, full, r.Height), bar / 2f);
+        }
+    }
 
     enum RingState { Scanning, Ready, Cleaning, Done }
 
@@ -893,10 +1254,10 @@ namespace Wisp
     /// where the arc should be; on a change the arc travels there from wherever it is drawn now, so nothing
     /// ever jumps: the spinning arc slows down and settles into the logo, the logo's gap opens into the
     /// cleaning progress, a full ring unwinds back into the spinner. Dust keeps flying off the arc's head
-    /// (frozen in flight while idle), sparkles grow and shrink, the number and the caption cross-fade.
+    /// (frozen in flight while idle), sparkles grow and shrink, the figures of the number flow into one another.
     /// </para>
     /// </summary>
-    class CleanRing : SkinControl, IScalable
+    class CleanRing : SkinControl, IScalable, ISettles
     {
         public void ApplyScale()
         {
@@ -915,13 +1276,15 @@ namespace Wisp
         Func<float, float> travelEase = Anim.EaseInOut;
         float lastStart = Logo.SolidStart, lastSweep;
 
-        float shownBytes, progress, dust, sparkleReady, sparkleDone, numFade = 1, capFade = 1, phase;
+        float progress, dust, sparkleReady, sparkleDone, phase;
+        // (A float would lose the last megabytes of a large number.)
+        double shownBytes, bytesTarget;
         double lastPhaseAt = -1;
         long targetBytes;
         // Cleaning: the progress shown follows the reported one frame by frame (restarting a tween on every
         // report, several a second, reset its speed each time and the arc moved in jerks). The number in the
         // middle does the same while frames run (scanning, cleaning): it counts at an even pace, not in surges.
-        float progressTarget, bytesTarget;
+        float progressTarget;
         bool followBytes;
         float lastStep = -1;
         // The arc's speed as drawn (deg/s), so a spinning arc that settles keeps its speed and brakes from it
@@ -929,10 +1292,11 @@ namespace Wisp
         float startVel, sweepVel, velSec = -1, velStart, velSweep;
         bool hermite;
         float m0Start, m0Sweep;
-        string caption = "", prevCaption = "", prevNumber = "", lastNumber = "";
+        readonly RollingNumber number = new RollingNumber();
+        readonly FlowText caption;
         readonly Tweened hover, press;
         readonly object frameKey = new object(), numKey = new object(), travelKey = new object(), progKey = new object(),
-            dustKey = new object(), readyKey = new object(), doneKey = new object(), numFadeKey = new object(), capKey = new object();
+            dustKey = new object(), readyKey = new object(), doneKey = new object();
         bool running;
         bool clickable;
         Font numFont, capFont;
@@ -950,7 +1314,8 @@ namespace Wisp
             }
         }
 
-        float RingSize { get { return (Math.Min(Width, Height) - S(24)) * 0.84f; } }
+        /// <summary>Nearly the whole control: only what hovering and the last sparkles add is left around it.</summary>
+        float RingSize { get { return (Math.Min(Width, Height) - S(16)) * 0.94f; } }
         // Display frame time, so the arc moves the same amount every refresh (not when the paint happens to run).
         double born = Anim.Now;
         float Sec { get { return (float)((Anim.FrameNow - born) / 1000); } }
@@ -958,9 +1323,9 @@ namespace Wisp
         /// <summary>The ring grows with the window; its number and caption grow with it.</summary>
         void FitFonts(float ring)
         {
-            float k = Math.Max(0.85f, Math.Min(1.8f, ring / S(276)));
-            float numPt = (float)Math.Round(Theme.BigFont.SizeInPoints * k * 2) / 2;
-            float capPt = (float)Math.Round(Theme.UiFont.SizeInPoints * Math.Max(1f, Math.Min(1.35f, k)) * 2) / 2;
+            float k = Math.Max(0.85f, Math.Min(2.6f, ring / S(276)));
+            float numPt = (float)Math.Round(Theme.BigFont.SizeInPoints * 1.12f * k * 2) / 2;
+            float capPt = (float)Math.Round(Theme.UiFont.SizeInPoints * Math.Max(1f, Math.Min(1.7f, 0.35f + k * 0.65f)) * 2) / 2;
             if (numFont == null || Math.Abs(numFont.SizeInPoints - numPt) > 0.01f)
             {
                 if (numFont != null) numFont.Dispose();
@@ -981,34 +1346,18 @@ namespace Wisp
 
         public CleanRing()
         {
+            caption = new FlowText(Invalidate);
             hover = new Tweened(Invalidate);
             press = new Tweened(Invalidate);
         }
 
         public RingState State { get { return state; } }
 
-        /// <summary>The line under the number; a new text cross-fades with the old one (out, then in).</summary>
+        /// <summary>The line under the number; other words fade over, a number in it flows into the new one.</summary>
         public string Caption
         {
-            get { return caption; }
-            set
-            {
-                value = value ?? "";
-                if (value == caption) return;
-                // Only the numbers changed ("cleaning… 34%" → "35%"): no new fade (one running goes on), it
-                // would flicker on every step.
-                if (Anim.OnlyNumbersDiffer(value, caption))
-                {
-                    caption = value;
-                    Invalidate();
-                    return;
-                }
-                prevCaption = capFade > 0.5f ? caption : prevCaption;
-                caption = value;
-                if (!IsHandleCreated || !Visible) { Anim.Cancel(capKey); capFade = 1; Invalidate(); return; }
-                capFade = 0;
-                Anim.Run(capKey, 320, t => { capFade = t; Invalidate(); });
-            }
+            get { return caption.Text; }
+            set { caption.Set(value, IsHandleCreated && Visible); }
         }
 
         public void SetState(RingState s)
@@ -1017,6 +1366,7 @@ namespace Wisp
             introPending = false;
             var prev = state;
             state = s;
+            if (s == RingState.Scanning) Roll(true);
 
             // The arc sets off from exactly where it is drawn now.
             fromStart = lastStart;
@@ -1109,15 +1459,32 @@ namespace Wisp
             }
             if (followBytes)
             {
-                float d = bytesTarget - shownBytes;
-                shownBytes += d * (1 - (float)Math.Exp(-dt / 0.22f));
-                if (Math.Abs(bytesTarget - shownBytes) < Math.Max(1f, Math.Abs(bytesTarget) * 0.0005f))
+                double d = bytesTarget - shownBytes;
+                shownBytes += d * (1 - Math.Exp(-dt / 0.22f));
+                bool there = Math.Abs(bytesTarget - shownBytes) < Math.Max(1, Math.Abs(bytesTarget) * 0.0005);
+                if (there) shownBytes = bytesTarget;
+                // The figures change a few times a second, each time all the way: every frame another number would only flicker.
+                if (number.Still >= (there ? 0 : -60))
                 {
-                    shownBytes = bytesTarget;
-                    followBytes = false;
+                    Roll(true);
+                    if (there) followBytes = false;
                 }
             }
         }
+
+        /// <summary>Lets the number flow into what it is now.</summary>
+        void Roll(bool animate)
+        {
+            string to = state == RingState.Scanning && targetBytes == 0 ? "…" : L.SizeOnTheWay((long)Math.Round(shownBytes), targetBytes);
+            if (to == number.Text) return;
+            bool rises = shownBytes >= rolled;
+            rolled = shownBytes;
+            if (number.Set(to, rises, animate && IsHandleCreated && Visible && number.Text.Length > 0))
+                Anim.Run(numKey, RollingNumber.Ms + 40, t => Invalidate(), null, x => x);
+            Invalidate();
+        }
+
+        double rolled;
 
         /// <summary>Animates a value from where it is to a target (with an optional delay); growing ones overshoot a little.</summary>
         void To(object key, Func<float> get, Action<float> set, float target, int ms, int delay)
@@ -1187,39 +1554,26 @@ namespace Wisp
             }
         }
 
-        /// <summary>The number in the middle counts to the new value.</summary>
-        public void SetBytes(long bytes, bool animate = true)
+        /// <summary>The number in the middle flows into the new one. count: by way of what lies between (a total that grows while it is looked at).</summary>
+        public void SetBytes(long bytes, bool count = true)
         {
             targetBytes = bytes;
-            float from = shownBytes;
-            if (!animate)
+            // Frames run while scanning and cleaning: the number follows the latest total there.
+            if (count && running && (state == RingState.Scanning || state == RingState.Cleaning))
             {
-                // A new count (cleaning starts from zero): the old number leaves upwards, the new one comes in.
-                string before = NumberText();
-                Anim.Cancel(numKey);
-                followBytes = false;
-                shownBytes = bytes;
-                if (IsHandleCreated && Visible && before != NumberText() && numFade >= 1)
-                {
-                    prevNumber = before;
-                    numFade = 0;
-                    Anim.Run(numFadeKey, 380, t => { numFade = t; Invalidate(); });
-                }
-                Invalidate();
-                return;
-            }
-            if (running)
-            {
-                // Frames run anyway (scanning, cleaning): the number follows the latest total frame by frame;
-                // a 700 ms tween restarted on every report counted in surges.
-                Anim.Cancel(numKey);
                 bytesTarget = bytes;
                 followBytes = true;
                 return;
             }
             followBytes = false;
-            Anim.Run(numKey, 700, t => { shownBytes = from + (bytes - from) * t; Invalidate(); });
+            shownBytes = bytesTarget = bytes;
+            Roll(true);
         }
+
+        /// <summary>Another language: the same number in its words.</summary>
+        public void Retell() { Roll(false); }
+
+        public void Settle() { number.Settle(); caption.Settle(); }
 
         /// <summary>Cleaning progress 0..1; the arc glides to it (it never moves backwards).</summary>
         public void SetProgress(float value)
@@ -1235,17 +1589,6 @@ namespace Wisp
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover.To(0, 260); press.To(0, 160); }
         protected override void OnMouseDown(MouseEventArgs e) { base.OnMouseDown(e); if (Clickable && e.Button == MouseButtons.Left) press.To(1, 80); }
         protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); press.To(0, 220); }
-
-        static float Smooth(float a, float b, float t)
-        {
-            float x = Math.Max(0, Math.Min(1, (t - a) / (b - a)));
-            return x * x * (3 - 2 * x);
-        }
-
-        string NumberText()
-        {
-            return state == RingState.Scanning && targetBytes == 0 ? "…" : L.Size((long)Math.Round(shownBytes));
-        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -1344,36 +1687,15 @@ namespace Wisp
                 Logo.DrawSparkle(g, new PointF(c.X + r2 * (float)Math.Cos(a2), c.Y + r2 * (float)Math.Sin(a2)), stroke * 0.95f * Math.Max(0, sparkleDone - 0.15f), violet);
             }
 
-            // ----- the middle: number and caption, each cross-fading out, then in -----
-            string number = NumberText();
-            bool dots = number == "…";
-            // "…" turning into a size (or back): the old one leaves upwards, once per change.
-            if (lastNumber.Length > 0 && (lastNumber == "…") != dots && numFade >= 1)
-            {
-                prevNumber = lastNumber;
-                numFade = 0;
-                Anim.Run(numFadeKey, 380, t => { numFade = t; Invalidate(); });
-            }
-            lastNumber = number;
-
+            // ----- the middle: number and caption -----
+            if (number.Text.Length == 0) Roll(false);
             if (numFont == null) FitFonts(RingSize);
             int bh = numFont.Height, ch = capFont.Height;
             // Number and caption are centred as one block inside the ring.
             int top = (int)Math.Round(c.Y - (bh + S(2) + ch) / 2f);
-            float shift = S(8);
-            if (numFade < 1 && prevNumber.Length > 0)
-            {
-                float outA = 1 - Smooth(0, 0.55f, numFade), inA = Smooth(0.4f, 1, numFade);
-                TextDraw.DrawText(g, prevNumber, numFont, new RectangleF(0, top - shift * numFade, Width, bh), Anim.Blend(inner, p.Text, outA), TextCenter);
-                TextDraw.DrawText(g, number, numFont, new RectangleF(0, top + shift * (1 - numFade), Width, bh), Anim.Blend(inner, p.Text, inA), TextCenter);
-            }
-            else TextDraw.DrawText(g, number, numFont, new Rectangle(0, top, Width, bh), p.Text, TextCenter);
-
+            number.Draw(g, numFont, new Rectangle(0, top, Width, bh), p.Text);
             int innerW = (int)(radius * 2 - stroke * 2);
-            var capRect = new Rectangle((Width - innerW) / 2, top + bh + S(2), innerW, ch);
-            if (capFade < 1 && prevCaption.Length > 0)
-                TextDraw.DrawText(g, prevCaption, capFont, capRect, Anim.Blend(inner, p.TextDim, 1 - Smooth(0, 0.5f, capFade)), TextCenter | TextFormatFlags.EndEllipsis);
-            TextDraw.DrawText(g, caption, capFont, capRect, Anim.Blend(inner, p.TextDim, Smooth(0.5f, 1, capFade)), TextCenter | TextFormatFlags.EndEllipsis);
+            caption.Draw(g, capFont, new Rectangle((Width - innerW) / 2, top + bh + S(2), innerW, ch), p.TextDim, inner, TextCenter | TextFormatFlags.EndEllipsis);
         }
 
         protected override void Dispose(bool disposing)
@@ -1382,6 +1704,7 @@ namespace Wisp
             {
                 if (numFont != null) numFont.Dispose();
                 if (capFont != null) capFont.Dispose();
+                number.Dispose();
             }
             base.Dispose(disposing);
         }

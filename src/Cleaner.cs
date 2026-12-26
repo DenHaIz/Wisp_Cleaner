@@ -11,6 +11,10 @@ namespace Wisp
         public long Freed;
         public long Files;
         public long Failed;
+        /// <summary>Stopped by the person before the end.</summary>
+        public bool Stopped;
+        /// <summary>Left out because their programs run (their names).</summary>
+        public readonly List<string> Busy = new List<string>();
         public readonly List<string> Items = new List<string>();
     }
 
@@ -22,9 +26,30 @@ namespace Wisp
         {
             var files = new List<FileEntry>();
             long size = 0, count = 0;
-            if (item.Special == Special.RecycleBin)
+            // (Without any files of its own a running program has nothing to say here.)
+            item.BusyNow = item.IsBusy() && item.ExistingRoots().Any();
+            if (item.BusyNow) { }   // its program runs: nothing of it is taken
+            else if (item.Special == Special.WindowsOld)
             {
-                Native.QueryRecycleBin(out size, out count);
+                foreach (string root in item.Roots()) size += FileOps.DirSize(root, cancel);
+            }
+            else if (item.Special == Special.ComponentStore) { }   // asked only when the person wants to know: it takes minutes
+            else if (item.Special == Special.RecycleBin)
+            {
+                foreach (var d in Bins(item.Drive))
+                {
+                    long s, n;
+                    if (Native.QueryRecycleBin(d.Root, out s, out n)) { size += s; count += n; }
+                }
+                item.Gather(files, cancel);
+                foreach (var f in files) size += f.Size;
+                count += files.Count;
+            }
+            else if (item.Gather != null)
+            {
+                item.Gather(files, cancel);
+                foreach (var f in files) size += f.Size;
+                count = files.Count;
             }
             else
             {
@@ -43,6 +68,11 @@ namespace Wisp
                 item.Count = count;
                 item.Scanned = true;
             }
+        }
+
+        static IEnumerable<LocalDrive> Bins(string drive)
+        {
+            return Drives.All().Where(d => drive.Length == 0 || d.Root.Equals(drive, StringComparison.OrdinalIgnoreCase));
         }
 
         /// <summary>
@@ -74,9 +104,10 @@ namespace Wisp
         /// Deletes what the last scan found in the given items. progress(freedSoFar, total) is called
         /// from this thread at most every ~40 ms.
         /// </summary>
-        public static CleanResult Clean(List<CleanItem> items, Action<long, long> progress)
+        public static CleanResult Clean(List<CleanItem> items, Action<long, long> progress, Func<bool> cancel = null)
         {
             var result = new CleanResult();
+            items = items.Where(i => !i.Link).ToList();
             long total = items.Sum(i => i.Size);
             var sw = Stopwatch.StartNew();
             long lastReport = -100;
@@ -89,28 +120,37 @@ namespace Wisp
 
             foreach (var item in items)
             {
+                if (cancel != null && cancel()) { result.Stopped = true; break; }
                 long before = result.Freed;
+                // (Started since the scan.)
+                if (item.IsBusy()) { item.BusyNow = true; result.Busy.Add(item.Name); continue; }
                 if (item.Special == Special.RecycleBin)
                 {
-                    if (item.Size > 0 && Native.EmptyRecycleBin())
+                    foreach (var d in Bins(item.Drive))
                     {
-                        result.Freed += item.Size;
-                        result.Files += item.Count;
+                        long was, n, left, m;
+                        // What went is what the bin does not hold any more, not what it held.
+                        if (!Native.QueryRecycleBin(d.Root, out was, out n) || n == 0) continue;
+                        Native.EmptyRecycleBin(d.Root);
+                        if (!Native.QueryRecycleBin(d.Root, out left, out m)) continue;
+                        result.Freed += Math.Max(0, was - left);
+                        result.Files += Math.Max(0, n - m);
+                        result.Failed += m;
                     }
                 }
-                else
                 {
                     List<FileEntry> files;
                     lock (item) files = item.Files;
                     var roots = item.ExistingRoots().ToList();
                     var finals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (string r in roots) finals[r] = FileOps.RootFinal(r);
+                    foreach (string r in roots) finals[FileOps.Norm(r)] = FileOps.RootFinal(r);
                     foreach (var f in files)
                     {
+                        if (cancel != null && cancel()) { result.Stopped = true; break; }
                         // Only what lies under one of the item's own roots, whatever the scan list says;
                         // the real path is checked again at the moment of deletion.
-                        string root = roots.FirstOrDefault(r => FileOps.IsUnder(f.Path, r));
-                        if (root == null) continue;
+                        string norm = FileOps.Norm(f.Path), root = finals.ContainsKey(norm) ? norm : CleanItem.Above(norm).FirstOrDefault(finals.ContainsKey);
+                        if (root == null || FileOps.IsExcluded(f.Path)) continue;   // (excluded since the scan)
                         // The file may have been made anew since the scan (the same name in Temp, a new thumbnail
                         // cache): its age is checked again, and the size freed is what it is now.
                         long size;
@@ -125,7 +165,8 @@ namespace Wisp
                     }
                     // Empty folders go only where everything is cleaned: with file patterns (logs only, say) or without
                     // recursion the folders are not the item's to remove.
-                    if (item.Recursive && (item.Patterns == null || item.Patterns.Length == 0))
+                    if (item.After != null) try { item.After(); } catch { }
+                    if (!result.Stopped && item.Gather == null && item.Recursive && (item.Patterns == null || item.Patterns.Length == 0))
                         foreach (string r in roots) FileOps.RemoveEmptyDirs(r, item.MinAgeHours);
                 }
                 if (result.Freed > before) result.Items.Add(item.Name);

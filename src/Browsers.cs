@@ -298,6 +298,7 @@ namespace Wisp
             long total = 0;
             foreach (string path in p.Paths(what))
             {
+                if (FileOps.IsExcluded(path)) continue;
                 try
                 {
                     if (File.Exists(path)) total += new FileInfo(path).Length;

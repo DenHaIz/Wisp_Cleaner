@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.RegularExpressions;
 
 namespace Wisp
@@ -57,6 +58,7 @@ namespace Wisp
             {
                 foreach (string rel in new[] { "", "AppData", @"AppData\LocalLow", "Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos", "OneDrive", "Favorites" })
                     forbidden.Add(Norm(Path.Combine(u.Dir, rel)));
+                foreach (string own in u.Own) forbidden.Add(Norm(own));   // (wherever they were moved to)
                 foreach (string rel in new[] { "", "Programs", "Microsoft", "Packages" }) forbidden.Add(Norm(Path.Combine(u.Local, rel)));
                 foreach (string rel in new[] { "", "Microsoft", @"Microsoft\Windows\Start Menu", @"Microsoft\Windows\Start Menu\Programs", @"Microsoft\Windows\Start Menu\Programs\Startup" })
                     forbidden.Add(Norm(Path.Combine(u.Roaming, rel)));
@@ -88,7 +90,8 @@ namespace Wisp
         {
             if (string.IsNullOrWhiteSpace(path)) return false;
             string n = Norm(path);
-            if (n.Length < 8 || forbidden.Contains(n)) return false;
+            // (A folder on a server is nobody's leftovers and nobody's cache.)
+            if (n.Length < 8 || !Drives.IsLocal(n) || forbidden.Contains(n)) return false;
             try
             {
                 var attrs = File.GetAttributes(path);
@@ -137,6 +140,22 @@ namespace Wisp
             return Norm(path).StartsWith(Norm(root), StringComparison.OrdinalIgnoreCase) || string.Equals(path, root, StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>The list the paths below were made from, and those paths in the form they are compared in.</summary>
+        static volatile Tuple<string[], string[]> excluded = Tuple.Create(new string[0], new string[0]);
+
+        /// <summary>The folder or file is in one of the folders the person told to leave alone.</summary>
+        public static bool IsExcluded(string path)
+        {
+            var all = Settings.Excluded;
+            if (all.Length == 0) return false;
+            var known = excluded;
+            // (Asked for every file of a scan: the list itself is worked out once, a changed one is a new array.)
+            if (known.Item1 != all) excluded = known = Tuple.Create(all, Array.ConvertAll(all, Norm));
+            string n = Norm(path);
+            foreach (string e in known.Item2) if (n.StartsWith(e, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
         static readonly Dictionary<string, Regex> globs = new Dictionary<string, Regex>();
 
         public static bool Matches(string name, string[] patterns)
@@ -166,10 +185,12 @@ namespace Wisp
         public static void Collect(string root, string[] patterns, bool recursive, int minAgeHours, List<FileEntry> into, Func<bool> cancel = null)
         {
             DateTime cutoff = DateTime.UtcNow.AddHours(-minAgeHours);
+            if (IsExcluded(root)) return;
             try
             {
-                if (File.Exists(root))
+                if (Drives.HasFile(root))
                 {
+                    if (!IsSafeRoot(root)) return;
                     var fi = new FileInfo(root);
                     if ((fi.Attributes & FileAttributes.ReparsePoint) == 0 && Old(fi, cutoff, minAgeHours))
                         into.Add(new FileEntry { Path = fi.FullName, Size = fi.Length });
@@ -177,7 +198,7 @@ namespace Wisp
                 }
             }
             catch { return; }
-            if (!Directory.Exists(root) || !IsSafeRoot(root)) return;
+            if (!Drives.HasDir(root) || !IsSafeRoot(root)) return;
 
             var stack = new Stack<DirectoryInfo>();
             stack.Push(new DirectoryInfo(root));
@@ -197,7 +218,7 @@ namespace Wisp
                         if ((a & FileAttributes.ReparsePoint) != 0) continue;
                         if ((a & FileAttributes.Directory) != 0)
                         {
-                            if (recursive) stack.Push((DirectoryInfo)e);
+                            if (recursive && !IsExcluded(e.FullName)) stack.Push((DirectoryInfo)e);
                             continue;
                         }
                         var fi = (FileInfo)e;
@@ -219,7 +240,7 @@ namespace Wisp
         /// <summary>Size of everything under a folder (reparse points skipped).</summary>
         public static long DirSize(string root, Func<bool> cancel = null)
         {
-            if (!Directory.Exists(root)) return 0;
+            if (!Drives.HasDir(root)) return 0;
             long total = 0;
             var stack = new Stack<DirectoryInfo>();
             stack.Push(new DirectoryInfo(root));
@@ -249,11 +270,28 @@ namespace Wisp
         {
             try
             {
-                if (File.Exists(root)) return Secure.FinalPath(Path.GetDirectoryName(root));
-                if (!Directory.Exists(root) || !IsSafeRoot(root)) return null;
-                return Secure.FinalPath(root);
+                bool file = File.Exists(root);
+                if (!file && !Directory.Exists(root) || !IsSafeRoot(root)) return null;
+                string dir = file ? Path.GetDirectoryName(Path.GetFullPath(root)) : root;
+                // Where it must be, and where it is: a link put on the way after the check above leads elsewhere.
+                string must = MustBe(Norm(dir)), real = Secure.FinalPath(dir);
+                return must != null && string.Equals(must, real, StringComparison.OrdinalIgnoreCase) ? real : null;
             }
             catch { return null; }
+        }
+
+        /// <summary>The real path when no links are followed but those administrators made (a profile, or what is above it, moved elsewhere).</summary>
+        static string MustBe(string norm)
+        {
+            string anchor = Path.GetPathRoot(norm);
+            for (string p = norm.TrimEnd('\\'); p != null && p.Length > 3; p = Path.GetDirectoryName(p))
+                if (UserProfiles.All.Any(u => Norm(u.Dir).StartsWith(Norm(p), StringComparison.OrdinalIgnoreCase)) && (File.GetAttributes(p) & FileAttributes.ReparsePoint) != 0)
+                {
+                    anchor = Norm(p);
+                    break;
+                }
+            string real = Secure.FinalPath(anchor);
+            return real == null ? null : real + norm.Substring(anchor.Length);
         }
 
         /// <summary>Deletes one file (read-only too) if it really lies under rootFinal. False when locked, protected or redirected.</summary>
@@ -266,8 +304,8 @@ namespace Wisp
         /// <summary>Removes empty folders below root (never root itself), deepest first.</summary>
         public static void RemoveEmptyDirs(string root, int minAgeHours)
         {
-            if (!Directory.Exists(root) || !IsSafeRoot(root)) return;
-            string rootFinal = Secure.FinalPath(root);
+            if (!Directory.Exists(root) || !IsSafeRoot(root) || IsExcluded(root)) return;
+            string rootFinal = RootFinal(root);
             if (rootFinal == null) return;
             DateTime cutoff = DateTime.UtcNow.AddHours(-minAgeHours);
             var all = new List<DirectoryInfo>();
@@ -280,7 +318,7 @@ namespace Wisp
                 {
                     foreach (var d in dir.EnumerateDirectories())
                     {
-                        if ((d.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        if ((d.Attributes & FileAttributes.ReparsePoint) != 0 || IsExcluded(d.FullName)) continue;
                         all.Add(d);
                         stack.Push(d);
                     }

@@ -2,36 +2,53 @@
 
 <h1 align="center">Wisp Cleaner</h1>
 
-<p align="center"><a href="#русский">Русский</a> · <a href="#english">English</a></p>
+<p align="center">Освобождает место на диске и полностью удаляет программы в Windows 10 и 11</p>
 
-## Русский
+<p align="center">
+<a href="https://github.com/DenHaIz/Wisp_Cleaner/releases/latest/download/WispCleaner.exe"><b>Скачать</b></a>
+&nbsp;·&nbsp; <a href="https://github.com/DenHaIz/Wisp_Cleaner/releases/latest">Что нового</a>
+&nbsp;·&nbsp; <a href="README.en.md">English</a>
+</p>
 
-Очистка диска Windows в одном портативном `.exe`.
+---
 
-- **Очистка** — временные файлы и кэш всех пользователей, обновления, корзина. Одной кнопкой или по категориям.
-- **Автоочистка** — по расписанию или при нехватке места (по умолчанию выключена).
-- **Программы** — всех пользователей ПК, в том числе не вошедших. Удаление классических и Store-приложений с остатками, принудительное удаление с проверкой результата, поиск программ, удалённых не до конца, чистка реестра.
-- **Браузеры** — кэш, cookie, история по профилям. Пароли и закладки не трогаются.
-- **Файлы** — большие файлы и дубликаты. Удаление только в Корзину.
+## Очистка диска
 
-**Запуск:** скачайте `WispCleaner.exe` из [Releases](https://github.com/DenHaIz/Wisp_Cleaner/releases) и запустите. Установка не нужна, нужны права администратора. Настройки и резервные копии реестра хранятся рядом с exe.
+Программа находит то, что больше не нужно: временные файлы, остатки обновлений Windows, кэш браузеров и приложений, Корзину. Сначала она показывает, сколько места всё это занимает, а удаляет только отмеченное.
 
-**Сборка:** `build.cmd` → `bin\WispCleaner.exe`. Нужен только .NET Framework 4.8, встроенный в Windows.
+- Можно очистить все диски или один.
+- Чистит сразу у всех пользователей компьютера.
+- Документы, фотографии, пароли и история браузера остаются на месте.
+- Может чистить сам: раз в день, раз в неделю или когда на диске мало места.
 
-## English
+![Очистка диска](docs/ru/clean.png)
 
-Disk cleaner for Windows in a single portable `.exe`.
+## Удаление программ
 
-- **Clean** — temp files and caches of all users, updates, Recycle Bin. One click or by category.
-- **Auto-clean** — on a schedule or when disk space runs low (off by default).
-- **Programs** — of every user of the PC, signed in or not. Uninstall desktop and Store apps with leftovers, forced removal with the result checked, find programs removed only partly, registry clean-up.
-- **Browsers** — cache, cookies, history per profile. Passwords and bookmarks stay untouched.
-- **Files** — large files and duplicates. Deleted to the Recycle Bin only.
+Отметьте одну или несколько программ и нажмите «Удалить». После удаления Wisp Cleaner найдёт оставшиеся папки, ярлыки и записи и предложит убрать их.
 
-**Run:** download `WispCleaner.exe` from [Releases](https://github.com/DenHaIz/Wisp_Cleaner/releases) and run it. No install needed, administrator rights required. Settings and registry backups are stored next to the exe.
+- Удаляет обычные программы и приложения из Microsoft Store.
+- Если программа не удаляется или её деинсталлятор пропал, поможет кнопка «Принудительно».
+- Показывает программы, которые были удалены не до конца.
+- Честно сообщает, что удалить не получилось и почему.
 
-**Build:** `build.cmd` → `bin\WispCleaner.exe`. Only .NET Framework 4.8, built into Windows, is required.
+![Удаление программ](docs/ru/programs.png)
 
-## License
+## Ещё в программе
 
-[MIT](LICENSE) © DenHaIz
+- **Браузеры** — кэш, cookie и история отдельно для каждого профиля.
+- **Файлы** — самые большие файлы, одинаковые файлы и папки, которые занимают больше всего места. Удалённое попадает в Корзину, его можно вернуть.
+- **Исключения** — папки, которые программа никогда не тронет.
+
+## Как запустить
+
+1. [Скачайте WispCleaner.exe](https://github.com/DenHaIz/Wisp_Cleaner/releases/latest/download/WispCleaner.exe). Устанавливать ничего не нужно.
+2. Откройте файл и разрешите запуск от имени администратора: без этого Windows не даст удалить системный мусор.
+
+Файл не подписан, поэтому Windows может показать предупреждение. Проверить, что файл настоящий, можно по контрольной сумме SHA-256 на странице релиза.
+
+Рекламы и сбора данных нет. Настройки и резервные копии хранятся рядом с программой.
+
+---
+
+<sub>Собрать самому: <code>build.cmd</code>, нужен только .NET Framework 4.8 из состава Windows. Устройство программы: <a href="HANDOFF.md">HANDOFF.md</a>. Лицензия <a href="LICENSE">MIT</a> © DenHaIz. Данные на снимках вымышленные.</sub>

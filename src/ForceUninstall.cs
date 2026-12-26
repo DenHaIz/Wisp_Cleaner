@@ -10,7 +10,7 @@ using Microsoft.Win32;
 
 namespace Wisp
 {
-    enum LeftoverKind { Folder, File, RegKey, RegValue, Service, Task }
+    enum LeftoverKind { Folder, File, RegKey, RegValue, Service, Task, PathEntry }
 
     /// <summary>
     /// One thing to remove after (or instead of) a program's uninstaller: a folder, a shortcut, a registry
@@ -40,10 +40,23 @@ namespace Wisp
         public bool Checked { get; set; }
         public bool Checkable { get { return true; } }
         public RowKind RowKind { get { return RowKind.Normal; } }
-        public string IconPath { get { return null; } }
+        public string Sign
+        {
+            get
+            {
+                switch (Kind)
+                {
+                    case LeftoverKind.Folder: return "@folder";
+                    case LeftoverKind.Service: return "@settings";
+                    case LeftoverKind.Task: return "@clock";
+                    case LeftoverKind.RegKey: case LeftoverKind.RegValue: case LeftoverKind.PathEntry: return "@list";
+                    default: return "@file";
+                }
+            }
+        }
         public int Dot { get { return 0; } }
 
-        public bool IsRegistry { get { return Kind == LeftoverKind.RegKey || Kind == LeftoverKind.RegValue; } }
+        public bool IsRegistry { get { return Kind == LeftoverKind.RegKey || Kind == LeftoverKind.RegValue || Kind == LeftoverKind.PathEntry; } }
 
         public static string R(string ru, string en) { return L.T(ru, en); }
     }
@@ -55,7 +68,7 @@ namespace Wisp
     /// Windows Installer registration, services, scheduled tasks, autostart, shortcuts, App Paths and
     /// COM registrations. Removal backs up every registry key and value first.
     /// </summary>
-    static class ForceUninstall
+    static partial class ForceUninstall
     {
         /// <summary>Where installers keep copies of uninstallers for many programs.</summary>
         static readonly HashSet<string> installerCaches = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -108,14 +121,21 @@ namespace Wisp
             if (code != null && !app.Orphan) Msi(code, add);
             if (dirs.Count > 0)
             {
-                Services(dirs, add);
-                Tasks(dirs, add);
-                Autostart(dirs, add);
-                AppPaths(dirs, add);
-                Com(dirs, add);
-                Shortcuts(dirs, add);
+                References(dirs, found, add);
             }
+            Doubt(app, found);
             return found;
+        }
+
+        /// <summary>
+        /// A folder of the program's name in the profile of a user whose registry could not be read may be of a program they still
+        /// have: it is shown, not ticked. (Not so for a program that is that user's own.)
+        /// </summary>
+        static void Doubt(InstalledApp app, List<Leftover> found)
+        {
+            foreach (var l in found)
+                if (l.Checked && (l.Kind == LeftoverKind.Folder || l.Kind == LeftoverKind.File) && UserHives.OfUnread(l.Path) && !(app.InstallLocation.Length > 0 && FileOps.IsUnder(l.Path, app.InstallLocation)))
+                    l.Checked = false;
         }
 
         /// <summary>
@@ -133,7 +153,7 @@ namespace Wisp
             try
             {
                 string loc = app.InstallLocation.Trim().Trim('"').TrimEnd('\\');
-                if (loc.Length > 3 && loc.IndexOf('%') < 0 && Directory.Exists(loc) && !sharedPlace(loc) && !Leftovers.IsShared(System.IO.Path.GetFileName(loc)))
+                if (loc.Length > 3 && loc.IndexOf('%') < 0 && Drives.HasDir(loc) && !sharedPlace(loc) && !Leftovers.IsShared(System.IO.Path.GetFileName(loc)))
                     list.Add(loc);
             }
             catch { }
@@ -146,7 +166,7 @@ namespace Wisp
                 try
                 {
                     string exe = PathCheck.ExePath(cmd);
-                    if (string.IsNullOrEmpty(exe) || !File.Exists(exe) || sharedPlace(exe)) continue;
+                    if (string.IsNullOrEmpty(exe) || !Drives.HasFile(exe) || sharedPlace(exe)) continue;
                     if (!exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;   // an .ico proves nothing
                     if (cmd != app.Icon && !programFiles.Any(pf => FileOps.IsUnder(exe, pf))) continue;
                     if (System.IO.Path.GetFileName(exe).Equals("msiexec.exe", StringComparison.OrdinalIgnoreCase)) continue;
@@ -160,9 +180,10 @@ namespace Wisp
         /// <summary>
         /// The program's folder: InstallLocation, or the folder of its icon or uninstaller. Item2 is false
         /// when it is not certain the folder is the program's own (the name does not match, or another
-        /// installed program lives there) — such a folder is listed but not ticked.
+        /// installed program lives there) — such a folder is listed but not ticked. gone: also folders that are not there any
+        /// more (the uninstaller took them): what still names one of those leads nowhere.
         /// </summary>
-        static List<Tuple<string, bool>> InstallDirs(InstalledApp app, Keep keep)
+        static List<Tuple<string, bool>> InstallDirs(InstalledApp app, Keep keep, bool gone = false)
         {
             var result = new List<Tuple<string, bool>>();
             var candidates = new List<Tuple<string, bool>>();   // path, is InstallLocation
@@ -183,7 +204,9 @@ namespace Wisp
                 {
                     if (string.IsNullOrEmpty(dir) || dir.IndexOf('%') >= 0) continue;
                     dir = dir.Trim().Trim('"').TrimEnd('\\');
-                    if (!Directory.Exists(dir)) continue;
+                    if (!Drives.IsLocal(dir)) continue;
+                    bool there = Directory.Exists(dir);
+                    if (!there && !(gone && Secure.Gone(dir))) continue;
                     // An uninstaller in a "bin" or "uninstall" subfolder: the program's folder is the parent —
                     // only when the parent carries the program's name and is not a shared folder
                     // ("InstallShield Installation Information", "Package Cache"...).
@@ -200,7 +223,8 @@ namespace Wisp
                     if (!seen.Add(n)) continue;
                     // Ticked only when the folder carries the program's own name (a publisher's folder may hold its
                     // other products), is not shared, and no program that stays lives in it or around it.
-                    bool sure = Leftovers.NamedAfter(System.IO.Path.GetFileName(dir), app.Name) && !keep.Touches(dir);
+                    string last = System.IO.Path.GetFileName(dir);
+                    bool sure = (Leftovers.NamedAfter(last, app.Name) || !Directory.Exists(dir) && !Leftovers.IsShared(last) && !installerCaches.Contains(last)) && !keep.Touches(dir);
                     result.Add(Tuple.Create(dir, sure));
                 }
                 catch { }
@@ -282,6 +306,8 @@ namespace Wisp
                             using (var k = services.OpenSubKey(name))
                             {
                                 if (k == null || !PathCheck.Mentions(Reg.Str(k, "ImagePath"), dirs)) continue;
+                                object going = k.GetValue("DeleteFlag");   // (deleted already, goes at the restart)
+                                if (going is int && (int)going != 0) continue;
                                 object type = k.GetValue("Type"), launch = k.GetValue("LaunchProtected");
                                 bool driver = type is int && ((int)type & 0x3) != 0;
                                 bool prot = launch is int && (int)launch != 0;
@@ -442,7 +468,7 @@ namespace Wisp
                         var cur = stack.Pop();
                         try
                         {
-                            if (!Directory.Exists(cur.Item1)) continue;
+                            if (!Drives.HasDir(cur.Item1)) continue;
                             if (cur.Item2 < 5)
                                 foreach (string d in Directory.GetDirectories(cur.Item1))
                                     if ((File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0) stack.Push(Tuple.Create(d, cur.Item2 + 1));
@@ -503,7 +529,7 @@ namespace Wisp
             return new Leftover
             {
                 Kind = LeftoverKind.RegValue, Hive = hive, View = view, SubKey = sub, ValueName = name,
-                Path = Reg.Display(hive, view, sub) + " → " + name, Reason = reason, Checked = check,
+                Path = Reg.Display(hive, view, sub) + " → " + (name.Length > 0 ? name : Leftover.R("(по умолчанию)", "(default)")), Reason = reason, Checked = check,
             };
         }
     }
@@ -784,6 +810,9 @@ namespace Wisp
 
         public static RemoveResult Remove(List<Leftover> items)
         {
+            // Signed out since the list was made: their registry is a closed file again.
+            foreach (var i in items)
+                if (UserHives.SignedOut(i.Hive, i.SubKey) != null) i.SubKey = UserHives.MountPrefix + i.SubKey;
             // Keys of signed-out users: their registry is loaded for the removal and its check.
             var sids = UserHives.SidsIn(items.Select(i => i.SubKey)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             using (UserHives.Load(sids))
@@ -791,11 +820,12 @@ namespace Wisp
                 var unreachable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (string sid in sids)
                 {
-                    if (UserHives.IsMounted(sid)) continue;
+                    var theirs = items.Where(x => string.Equals(UserHives.SidOf(x.SubKey), sid, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (UserHives.IsWritable(sid, theirs.Any(x => UserHives.InClasses(x.SubKey)))) continue;
                     if (UserHives.IsSignedIn(sid))
                     {
                         // Signed in since the list was made: their registry is under HKEY_USERS\SID now.
-                        foreach (var i in items.Where(x => string.Equals(UserHives.SidOf(x.SubKey), sid, StringComparison.OrdinalIgnoreCase)))
+                        foreach (var i in theirs)
                             i.SubKey = UserHives.Online(i.SubKey);
                     }
                     else unreachable.Add(sid);
@@ -914,6 +944,11 @@ namespace Wisp
                 }
                 catch (Exception ex) { fail(v, ex.Message); }
             }
+            foreach (var v in items.Where(i => i.Kind == LeftoverKind.PathEntry).Where(open))
+            {
+                try { export(v.Hive, v.View, v.SubKey); ForceUninstall.RemovePathEntry(v); }
+                catch (Exception ex) { fail(v, ex.Message); }
+            }
             var gone = new List<string>();
             Action<Leftover> removeKey = k =>
             {
@@ -1007,6 +1042,9 @@ namespace Wisp
                 foreach (var w in together.Where(i => i.Kind == LeftoverKind.RegKey).OrderBy(i => i.SubKey.Length)) removeKey(w);
             }
 
+            ForceUninstall.Announce(items.Any(i => i.Kind == LeftoverKind.PathEntry || i.Kind == LeftoverKind.RegValue && i.SubKey.EndsWith("Environment", StringComparison.OrdinalIgnoreCase)),
+                items.Any(i => i.Kind == LeftoverKind.RegKey && i.SubKey.IndexOf("Classes", StringComparison.OrdinalIgnoreCase) >= 0));
+
             // 7. The result: every item is looked up again.
             foreach (var b in blocked)
                 r.Errors.Add((b.Key.Length > 0 ? b.Key + ": " : "") + L.T("удаление остановлено — ", "removal stopped — ") + b.Value);
@@ -1046,13 +1084,15 @@ namespace Wisp
             {
                 // A signed-out user's key while their registry is not loaded: missing says nothing.
                 string sid = UserHives.SidOf(l.SubKey);
-                if (sid != null && (l.IsRegistry || l.Kind == LeftoverKind.Service) && !UserHives.IsMounted(sid)) return State.Present;
+                if (sid != null && !UserHives.IsWritable(sid, UserHives.InClasses(l.SubKey)) || UserHives.SignedOut(l.Hive, l.SubKey) != null) return State.Present;
                 switch (l.Kind)
                 {
                     case LeftoverKind.RegKey:
                         using (var k = Reg.Open(l.Hive, l.View, l.SubKey)) return k == null ? State.Gone : State.Present;
                     case LeftoverKind.RegValue:
                         using (var k = Reg.Open(l.Hive, l.View, l.SubKey)) return k == null || k.GetValue(l.ValueName) == null ? State.Gone : State.Present;
+                    case LeftoverKind.PathEntry:
+                        return ForceUninstall.HasPathEntry(l) ? State.Present : State.Gone;
                     case LeftoverKind.Service:
                         using (var k = Reg.Open(l.Hive, l.View, l.SubKey))
                         {
@@ -1193,7 +1233,7 @@ namespace Wisp
             }
         }
 
-        static List<Process> ProcessesUnder(List<string> dirs)
+        static List<Process> ProcessesUnder(List<string> dirs, string onlyOf = null)
         {
             var list = new List<Process>();
             if (dirs.Count == 0) return list;
@@ -1201,7 +1241,7 @@ namespace Wisp
             foreach (var p in Process.GetProcesses())
             {
                 string img = p.Id == self || p.Id <= 4 ? null : Secure.ImagePath(p.Id);
-                if (img != null && Under(img, dirs)) list.Add(p);
+                if (img != null && Under(img, dirs) && (onlyOf == null || string.Equals(Secure.OwnerSid(p.Id), onlyOf, StringComparison.OrdinalIgnoreCase))) list.Add(p);
                 else p.Dispose();
             }
             return list;
@@ -1243,14 +1283,15 @@ namespace Wisp
         /// Ends what runs from the folders, in a few rounds (a watchdog may start a process again), and returns
         /// what is still running afterwards: its image path and why it did not close.
         /// </summary>
-        static List<Tuple<string, string>> KillProcessesUnder(List<string> dirs)
+        /// <param name="onlyOf">Only what this account runs (null: everyone's).</param>
+        internal static List<Tuple<string, string>> KillProcessesUnder(List<string> dirs, string onlyOf = null)
         {
             var left = new List<Tuple<string, string>>();
             if (dirs.Count == 0) return left;
             var denied = new HashSet<int>();
             for (int round = 0; round < 3; round++)
             {
-                var list = ProcessesUnder(dirs);
+                var list = ProcessesUnder(dirs, onlyOf);
                 if (list.Count == 0) return left;
                 foreach (var p in list)
                 {
@@ -1267,7 +1308,7 @@ namespace Wisp
                 }
                 System.Threading.Thread.Sleep(700);
             }
-            foreach (var p in ProcessesUnder(dirs))
+            foreach (var p in ProcessesUnder(dirs, onlyOf))
             {
                 try
                 {
@@ -1360,6 +1401,27 @@ namespace Wisp
                 File.AppendAllLines(FilePath, paths.Select(p => boot + "\t" + p), System.Text.Encoding.UTF8);
             }
             catch { }
+        }
+
+        /// <summary>What waits for the restart to be deleted (the footer's amber button); empty when nothing does.</summary>
+        public static List<string> Waiting()
+        {
+            var list = new List<string>();
+            try
+            {
+                if (!File.Exists(FilePath)) return list;
+                DateTime boot = BootTime;
+                foreach (string line in File.ReadAllLines(FilePath, System.Text.Encoding.UTF8))
+                {
+                    int tab = line.IndexOf('\t');
+                    DateTime then;
+                    if (tab < 0 || !DateTime.TryParse(line.Substring(0, tab), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out then)) continue;
+                    string path = line.Substring(tab + 1);
+                    if (Math.Abs((then.ToUniversalTime() - boot).TotalMinutes) < 2 && !list.Contains(path) && !Secure.Gone(path)) list.Add(path);
+                }
+            }
+            catch { }
+            return list;
         }
 
         /// <summary>After a restart: the queued paths that are still there (the list is then forgotten). Empty before a restart.</summary>

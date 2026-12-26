@@ -64,8 +64,8 @@ namespace Wisp
                         string loc = val("InstallLocation").Trim('"').TrimEnd('\\');
                         string icon = PathCheck.ExePath(val("DisplayIcon"), sid);
                         string uninstall = val("UninstallString");
-                        string folder = loc.Length > 3 && Directory.Exists(loc) && FileOps.IsSafeRoot(loc) ? loc : null;
-                        if (folder == null && !string.IsNullOrEmpty(icon) && File.Exists(icon) && icon.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        string folder = loc.Length > 3 && Drives.HasDir(loc) && FileOps.IsSafeRoot(loc) ? loc : null;
+                        if (folder == null && !string.IsNullOrEmpty(icon) && Drives.HasFile(icon) && icon.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                             folder = Path.GetDirectoryName(icon);
                         if (folder == null || !FileOps.IsSafeRoot(folder)) continue;   // the program is gone: nothing to show
 
@@ -78,10 +78,10 @@ namespace Wisp
                         result.Add(new InstalledApp
                         {
                             Kind = AppKind.Win32, Orphan = true, Name = name, Publisher = val("Publisher"), Version = val("DisplayVersion"),
-                            InstallLocation = folder, Icon = !string.IsNullOrEmpty(icon) && File.Exists(icon) ? icon : null,
+                            InstallLocation = folder, Icon = !string.IsNullOrEmpty(icon) && Drives.HasFile(icon) ? icon : null,
                             UninstallString = uninstall, QuietUninstallString = val("QuietUninstallString"),
                             UserSid = sid, BackupReg = file, View = view32 ? RegistryView.Registry32 : RegistryView.Registry64,
-                            Evidence = L.T("Запись убрана ", "Entry removed ") + File.GetLastWriteTime(file).ToString("d") + L.T(", а программа на месте", ", the program is still there"),
+                            Evidence = L.T("Запись убрана ", "Entry removed ") + L.Date(File.GetLastWriteTime(file)) + L.T(", а программа на месте", ", the program is still there"),
                         });
                     }
                     catch { }
@@ -143,7 +143,7 @@ namespace Wisp
                     if (sid != null)
                     {
                         string rest = reg.Key.Substring(m.Length - 1);   // "\Software\..."
-                        string now = UserHives.IsMounted(sid) ? @"HKEY_USERS\" + UserHives.MountPrefix + sid
+                        string now = UserHives.IsWritable(sid, false) ? @"HKEY_USERS\" + UserHives.MountPrefix + sid
                                    : UserHives.IsSignedIn(sid) ? @"HKEY_USERS\" + sid : null;
                         if (now == null)
                         {
@@ -340,7 +340,7 @@ namespace Wisp
                     squashed.Contains(squash(leaf)) || squashed.Contains(squash(Leftovers.CleanName(product))) ||
                     names.Any(n => Leftovers.NamedAfter(leaf, n))) continue;
                 if (!hit.Nested && (vendors.Contains(Vendor(company)) || vendors.Contains(Vendor(leaf)))) continue;
-                if (closed.Any(u => Directory.Exists(Path.Combine(u.Local, leaf)) || Directory.Exists(Path.Combine(u.Roaming, leaf)))) continue;
+                if (closed.Any(u => Drives.HasDir(Path.Combine(u.Local, leaf)) || Drives.HasDir(Path.Combine(u.Roaming, leaf)))) continue;
                 string name = product.Length >= 3 && !SystemName(product) && !product.StartsWith("TODO", StringComparison.OrdinalIgnoreCase) ? product : leaf;
                 result.Add(new InstalledApp
                 {
@@ -380,7 +380,7 @@ namespace Wisp
                         dir = Path.Combine(dir, parts[1]);
                         nested = true;
                     }
-                    if (keep.Touches(dir) || !Directory.Exists(dir)) return null;
+                    if (keep.Touches(dir) || !Drives.HasDir(dir)) return null;
                     return dir;
                 }
             }

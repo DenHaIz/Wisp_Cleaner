@@ -111,21 +111,6 @@ namespace Wisp
             finally { DestroyIcon(info.hIcon); }
         }
 
-        /// <summary>The shell's small icon for a file type (".mp4"), without touching any file.</summary>
-        public static Bitmap GetTypeIcon(string extension)
-        {
-            var info = new SHFILEINFO();
-            // SHGFI_USEFILEATTRIBUTES with FILE_ATTRIBUTE_NORMAL
-            IntPtr r = SHGetFileInfo("x" + extension, 0x80, ref info, (uint)Marshal.SizeOf(info), SHGFI_ICON | SHGFI_SMALLICON | 0x10);
-            if (r == IntPtr.Zero || info.hIcon == IntPtr.Zero) return null;
-            try
-            {
-                using (var icon = Icon.FromHandle(info.hIcon))
-                    return icon.ToBitmap();
-            }
-            finally { DestroyIcon(info.hIcon); }
-        }
-
         /// <summary>Icon by "file,index" (DisplayIcon of an installed program); 32 px so it stays sharp when scaled.</summary>
         public static Bitmap GetIcon(string file, int index)
         {
@@ -140,21 +125,24 @@ namespace Wisp
             finally { if (large[0] != IntPtr.Zero) DestroyIcon(large[0]); }
         }
 
-        /// <summary>Total size and item count of the Recycle Bin on all drives.</summary>
-        public static bool QueryRecycleBin(out long size, out long count)
+        /// <summary>
+        /// Size and item count of this account's Recycle Bin on one drive ("D:\"). (Asked for all at once, Windows also
+        /// answers for the bins of folders that are redirected to a server.)
+        /// </summary>
+        public static bool QueryRecycleBin(string root, out long size, out long count)
         {
             int hr;
             if (IntPtr.Size == 8)
             {
                 var info = new SHQUERYRBINFO64 { cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO64)) };
-                hr = SHQueryRecycleBin64(null, ref info);
+                hr = SHQueryRecycleBin64(root, ref info);
                 size = info.i64Size;
                 count = info.i64NumItems;
             }
             else
             {
                 var info = new SHQUERYRBINFO32 { cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO32)) };
-                hr = SHQueryRecycleBin32(null, ref info);
+                hr = SHQueryRecycleBin32(root, ref info);
                 size = info.i64Size;
                 count = info.i64NumItems;
             }
@@ -162,10 +150,10 @@ namespace Wisp
             return hr == 0;
         }
 
-        public static bool EmptyRecycleBin()
+        public static bool EmptyRecycleBin(string root)
         {
             // SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
-            int hr = SHEmptyRecycleBin(IntPtr.Zero, null, 0x1 | 0x2 | 0x4);
+            int hr = SHEmptyRecycleBin(IntPtr.Zero, root, 0x1 | 0x2 | 0x4);
             return hr == 0 || hr == unchecked((int)0x8000FFFF); // E_UNEXPECTED: the bin was already empty
         }
 
@@ -205,6 +193,27 @@ namespace Wisp
                 return SHLoadIndirectString(source, sb, sb.Capacity, IntPtr.Zero) == 0 ? sb.ToString() : null;
             }
             catch { return null; }
+        }
+    }
+
+    /// <summary>Keeps the PC from falling asleep while a job runs (a removal half done). UI thread only.</summary>
+    static class KeepAwake
+    {
+        [DllImport("kernel32.dll")]
+        static extern uint SetThreadExecutionState(uint flags);
+        const uint ES_CONTINUOUS = 0x80000000, ES_SYSTEM_REQUIRED = 0x00000001;
+
+        static bool on;
+
+        /// <summary>
+        /// The state belongs to the calling thread, so it is set and cleared on the UI thread, which lives as long
+        /// as the program does. Only idle sleep is held off: the screen still turns off, and the lid or Sleep still work.
+        /// </summary>
+        public static void Set(bool awake)
+        {
+            if (awake == on) return;
+            on = awake;
+            try { SetThreadExecutionState(awake ? ES_CONTINUOUS | ES_SYSTEM_REQUIRED : ES_CONTINUOUS); } catch { }
         }
     }
 }

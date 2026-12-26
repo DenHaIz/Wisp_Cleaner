@@ -14,7 +14,7 @@ namespace Wisp
 {
     enum AppKind { Win32, Store }
 
-    class InstalledApp : IRowInfo, ICheckRow, ISortable
+    class InstalledApp : IRowInfo, IIconRow, ICheckRow, ISortable
     {
         public IComparable SortKey(int column)
         {
@@ -45,6 +45,8 @@ namespace Wisp
         public string ProductCode;       // Windows Installer product {GUID}, or null
         public bool Hidden;              // a system component or an entry without an uninstaller: Windows does not list it
 
+        public bool Managed;             // the organization installs it by itself (Group Policy, Intune)
+
         // Removed not completely: still on the disk, but without an entry in the programs list
         public bool Orphan;
         public string Evidence = "";     // why it is listed: what of it still runs or is there
@@ -52,9 +54,36 @@ namespace Wisp
 
         // Store
         public string PackageFullName = "", PackageFamilyName = "";
+        /// <summary>Store: one row for the whole PC (seen as administrator); it is removed for everyone. UserSid is set only to remove it for one person.</summary>
+        public bool Everyone;
+        /// <summary>Store: the accounts that have it. Nobody: its files lie on the disk all the same.</summary>
+        public List<string> Users = new List<string>();
+        /// <summary>Store, to be removed for one person: others have it too, and may be working in it.</summary>
+        public bool OthersHaveIt;
+        /// <summary>Store: Windows gives it to every new account of this PC; null: it could not be asked.</summary>
+        public bool? Provisioned;
+
+        /// <summary>The people who have it, by name (accounts that are gone by their number).</summary>
+        public IEnumerable<string> UserNames
+        {
+            get { return Users.Select(sid => { var u = UserProfiles.BySid(sid); return u != null ? u.Name : sid; }); }
+        }
+
+        /// <summary>The same Store app, to be removed for one person only.</summary>
+        public InstalledApp ForOne(string sid)
+        {
+            var one = (InstalledApp)MemberwiseClone();
+            one.UserSid = sid;
+            one.OthersHaveIt = Users.Any(u => !string.Equals(u, sid, StringComparison.OrdinalIgnoreCase));
+            one.Users = new List<string> { sid };
+            one.Checked = false;
+            one.StatusText = "";
+            return one;
+        }
 
         public RowKind RowKind { get { return Failed ? RowKind.Danger : RowKind.Normal; } }
         public string IconPath { get { return Icon; } }
+        public string Sign { get { return Kind == AppKind.Store ? "@windows" : ""; } }
         public int Dot { get { return (Broken || Orphan) && !Failed ? 3 : 0; } }
 
         public UserProfile User { get { return UserProfiles.BySid(UserSid); } }
@@ -65,7 +94,14 @@ namespace Wisp
             {
                 var u = User;
                 string who = u != null && UserProfiles.Many ? " · " + u.Name : "";
-                if (Kind == AppKind.Store) return "Microsoft Store" + who;
+                if (Kind == AppKind.Store)
+                {
+                    if (Hidden && (Users.Count > 0 || !Everyone)) return L.T("Компонент Store", "Store component");
+                    if (!Everyone || UserSid != null) return "Microsoft Store" + who;
+                    if (Users.Count == 0) return "Microsoft Store" + L.T(" · ни у кого", " · nobody has it");
+                    if (Users.Count > 1) return "Microsoft Store" + L.T(" · у ", " · ") + Users.Count + L.T(" польз.", " users");
+                    return "Microsoft Store" + (UserProfiles.Many ? " · " + UserNames.First() : "");
+                }
                 if (Orphan) return L.T("Без записи", "No entry") + who;
                 if (Hidden) return L.T("Компонент", "Component") + who;
                 return L.T("Классическая", "Desktop") + who;
@@ -98,19 +134,20 @@ namespace Wisp
         /// <summary>Whether the program is still there; true when it cannot be told (never "gone" on a failed look).</summary>
         public bool StillInstalled()
         {
-            if (Kind == AppKind.Store) return StoreApps.IsInstalled(PackageFullName, UserSid) != false;
+            if (Kind == AppKind.Store) return StoreApps.IsInstalled(this) != false;
             if (Orphan) return !Secure.Gone(InstallLocation);
             try
             {
-                // A signed-out user's entry: their registry is loaded for the look.
-                using (Offline ? UserHives.Load(new[] { UserSid }) : null)
+                // The entry of a user who is not signed in (now: they may have come or gone since the list was read): their
+                // registry is loaded for the look.
+                string path = UserHives.Online(KeyPath);
+                bool closed = Offline && !UserHives.IsSignedIn(UserSid) || UserHives.SignedOut(Hive, KeyPath) != null;
+                using (closed ? UserHives.Read(new[] { UserSid }) : null)
                 {
-                    string path = KeyPath;
-                    if (Offline && !UserHives.IsMounted(UserSid))
+                    if (closed)
                     {
-                        // Signed in since the list was read: the entry is under HKEY_USERS\SID now. Neither: cannot tell.
-                        if (!UserHives.IsSignedIn(UserSid)) return true;
-                        path = UserHives.Online(KeyPath);
+                        if (UserHives.IsMounted(UserSid)) path = UserHives.MountPrefix + path;
+                        else if (!UserHives.IsSignedIn(UserSid)) return true;   // cannot tell
                     }
                     using (var b = RegistryKey.OpenBaseKey(Hive, View))
                     using (var k = b.OpenSubKey(path + "\\" + KeyName))
@@ -185,6 +222,8 @@ namespace Wisp
                 catch { }
             }
             PerUserMsi(add);
+            var managed = Managed.Codes();
+            if (managed.Count > 0) foreach (var a in list) a.Managed = a.ProductCode != null && managed.Contains(a.ProductCode);
             return list;
         }
 
@@ -319,7 +358,7 @@ namespace Wisp
             int comma = s.LastIndexOf(',');
             if (comma > 0 && int.TryParse(s.Substring(comma + 1).Trim(), out index)) s = s.Substring(0, comma);
             s = s.Trim().Trim('"');
-            if (!File.Exists(s)) return null;
+            if (!Drives.HasFile(s)) return null;
             if (s.EndsWith(".ico", StringComparison.OrdinalIgnoreCase))
             {
                 try
@@ -347,7 +386,7 @@ namespace Wisp
             {
                 idx = s.IndexOf(' ', idx + 1);
                 string cand = idx < 0 ? s : s.Substring(0, idx);
-                if (File.Exists(cand)) return Tuple.Create(cand, idx < 0 ? "" : s.Substring(idx + 1).Trim());
+                if (Drives.HasFile(cand)) return Tuple.Create(cand, idx < 0 ? "" : s.Substring(idx + 1).Trim());
                 if (cand.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                     return Tuple.Create(cand, idx < 0 ? "" : s.Substring(idx + 1).Trim());
                 if (idx < 0) break;
@@ -577,208 +616,6 @@ namespace Wisp
         }
     }
 
-    /// <summary>Microsoft Store (packaged) apps of the current user, via PowerShell's Appx module.</summary>
-    static class StoreApps
-    {
-        /// <summary>
-        /// The apps of this account; as administrator, those of every user of the PC (Get-AppxPackage -AllUsers
-        /// with each package's users), one row per user who has the app — on a shared PC an administrator sees
-        /// and removes the apps of people who are not signed in, too.
-        /// </summary>
-        public static List<InstalledApp> Load()
-        {
-            var list = new List<InstalledApp>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            bool all = Secure.IsElevated;
-            string filter = " | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -and $_.SignatureKind -ne 'System' } | ";
-            string fields = "$_.Name + \"`t\" + $_.PackageFullName + \"`t\" + $_.PackageFamilyName + \"`t\" + $_.InstallLocation + \"`t\" + $_.Version";
-            string script =
-                "$ErrorActionPreference='SilentlyContinue';" +
-                "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
-                (all
-                    ? "Get-AppxPackage -AllUsers -PackageTypeFilter Main" + filter +
-                      "ForEach-Object { $line = " + fields + "; foreach ($u in $_.PackageUserInformation) { " +
-                      "if (\"$($u.InstallState)\" -eq 'Installed') { $line + \"`t\" + $u.UserSecurityId.Sid } } }"
-                    : "Get-AppxPackage -PackageTypeFilter Main" + filter + "ForEach-Object { " + fields + " }");
-            string output = PowerShell(script, 120000);
-            foreach (string line in output.Split('\n'))
-            {
-                var parts = line.TrimEnd('\r').Split('\t');
-                if (parts.Length < 5 || parts[3].Length == 0) continue;
-                string sid = parts.Length > 5 ? parts[5].Trim() : null;
-                if (all && (sid == null || !(sid.StartsWith("S-1-5-21-") || sid.StartsWith("S-1-12-1-")))) continue;   // real accounts only
-                if (string.Equals(sid, Secure.SelfSid, StringComparison.OrdinalIgnoreCase)) sid = null;
-                if (!seen.Add(parts[1] + "|" + sid)) continue;
-                var app = new InstalledApp
-                {
-                    Kind = AppKind.Store, Name = parts[0], PackageFullName = parts[1], PackageFamilyName = parts[2],
-                    InstallLocation = parts[3], Version = parts[4], UserSid = sid,
-                };
-                if (ReadManifest(app)) list.Add(app);
-            }
-            return list;
-        }
-
-        /// <summary>" -User 'S-1-5-…'" for another user's packages (administrator only), empty for this account's.</summary>
-        static string UserArg(string sid)
-        {
-            return sid == null || !Regex.IsMatch(sid, @"^S-1-[0-9\-]+$") ? "" : " -User '" + sid + "'";
-        }
-
-        /// <summary>Display name, publisher and logo from AppxManifest.xml; false for packages without a Start menu entry.</summary>
-        static bool ReadManifest(InstalledApp app)
-        {
-            string path = Path.Combine(app.InstallLocation, "AppxManifest.xml");
-            if (!File.Exists(path)) return false;
-            try
-            {
-                var doc = new XmlDocument();
-                doc.Load(path);
-                string display = null, publisher = null, logo = null;
-                bool listed = false;
-                foreach (XmlNode n in doc.GetElementsByTagName("*"))
-                {
-                    if (n.LocalName == "DisplayName" && n.ParentNode != null && n.ParentNode.LocalName == "Properties") display = n.InnerText;
-                    else if (n.LocalName == "PublisherDisplayName") publisher = n.InnerText;
-                    else if (n.LocalName == "Logo" && n.ParentNode != null && n.ParentNode.LocalName == "Properties") logo = n.InnerText;
-                    else if (n.LocalName == "VisualElements")
-                    {
-                        var attr = n.Attributes != null ? n.Attributes["AppListEntry"] : null;
-                        if (attr == null || !attr.Value.Equals("none", StringComparison.OrdinalIgnoreCase)) listed = true;
-                    }
-                }
-                if (!listed) return false;
-                app.Name = Resolve(app, display) ?? app.Name;
-                app.Publisher = Resolve(app, publisher) ?? "";
-                if (logo != null) app.Icon = FindLogo(Path.Combine(app.InstallLocation, logo));
-                return true;
-            }
-            catch { return false; }
-        }
-
-        static string Resolve(InstalledApp app, string value)
-        {
-            if (string.IsNullOrEmpty(value)) return null;
-            if (!value.StartsWith("ms-resource:", StringComparison.OrdinalIgnoreCase)) return value;
-            string key = value.Substring("ms-resource:".Length);
-            var candidates = new List<string>();
-            if (key.StartsWith("//")) candidates.Add("ms-resource:" + key);
-            else if (key.StartsWith("/")) candidates.Add("ms-resource://" + app.Name + key);
-            else
-            {
-                candidates.Add("ms-resource://" + app.Name + "/resources/" + key);
-                candidates.Add("ms-resource://" + app.Name + "/" + key);
-            }
-            foreach (string c in candidates)
-            {
-                string r = Native.LoadIndirectString("@{" + app.PackageFullName + "?" + c + "}");
-                if (!string.IsNullOrEmpty(r)) return r;
-            }
-            return null;
-        }
-
-        /// <summary>Logo files carry scale qualifiers (StoreLogo.scale-100.png): pick the best existing one.</summary>
-        static string FindLogo(string declared)
-        {
-            if (File.Exists(declared)) return declared;
-            string dir = Path.GetDirectoryName(declared);
-            if (!Directory.Exists(dir)) return null;
-            string stem = Path.GetFileNameWithoutExtension(declared), ext = Path.GetExtension(declared);
-            string[] files;
-            try { files = Directory.GetFiles(dir, stem + "*" + ext); }
-            catch { return null; }
-            foreach (string pref in new[] { "targetsize-32", "scale-200", "scale-100", "targetsize-48", "targetsize-24" })
-            {
-                var f = files.FirstOrDefault(x => x.IndexOf(pref, StringComparison.OrdinalIgnoreCase) >= 0 && x.IndexOf("contrast", StringComparison.OrdinalIgnoreCase) < 0);
-                if (f != null) return f;
-            }
-            return files.FirstOrDefault();
-        }
-
-        public static System.Drawing.Bitmap LoadLogo(string path)
-        {
-            try
-            {
-                using (var src = System.Drawing.Image.FromFile(path))
-                {
-                    var bmp = new System.Drawing.Bitmap(32, 32);
-                    using (var g = System.Drawing.Graphics.FromImage(bmp))
-                    {
-                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                        g.DrawImage(src, 0, 0, 32, 32);
-                    }
-                    return bmp;
-                }
-            }
-            catch { return null; }
-        }
-
-        /// <summary>
-        /// Whether the package is still there; null when PowerShell could not tell (Get-AppxPackage fails in
-        /// some hosts on 24H2 with TypeInitializationException) — "could not ask" must never read as "gone".
-        /// </summary>
-        public static bool? IsInstalled(string fullName, string sid)
-        {
-            string error;
-            return IsInstalled(fullName, sid, out error);
-        }
-
-        static bool? IsInstalled(string fullName, string sid, out string error)
-        {
-            string output = PowerShell("try { $p = @(Get-AppxPackage" + UserArg(sid) + " -ErrorAction Stop | Where-Object { $_.PackageFullName -eq '" +
-                fullName.Replace("'", "''") + "' }); if ($p.Count -gt 0) { 'yes' } else { 'no' } } catch { 'err ' + $_.Exception.Message }", 60000);
-            string last = LastLine(output);
-            error = last.StartsWith("err ") ? last.Substring(4) : last.Length == 0 ? "PowerShell" : last;
-            if (last == "yes") return true;
-            if (last == "no") return false;
-            return null;
-        }
-
-        /// <summary>Removes the package; throws with Windows' own reason when it is still there or cannot be checked.</summary>
-        public static bool Uninstall(InstalledApp app)
-        {
-            string removeOut = PowerShell("try { Remove-AppxPackage -Package '" + app.PackageFullName.Replace("'", "''") + "'" + UserArg(app.UserSid) +
-                " -ErrorAction Stop; 'ok' } catch { 'err ' + $_.Exception.Message }", 5 * 60000);
-            string checkError;
-            bool? still = IsInstalled(app.PackageFullName, app.UserSid, out checkError);
-            if (still == false) return true;
-            string last = LastLine(removeOut);
-            if (last.StartsWith("err ")) throw new InvalidOperationException(last.Substring(4).Trim());
-            if (still == null)
-                throw new InvalidOperationException(L.T("не удалось проверить результат: ", "could not check the result: ") + checkError);
-            return false;
-        }
-
-        static string LastLine(string output)
-        {
-            var lines = (output ?? "").Split('\n').Select(s => s.Trim()).Where(s => s.Length > 0).ToList();
-            return lines.Count > 0 ? lines[lines.Count - 1] : "";
-        }
-
-        static string PowerShell(string script, int timeoutMs)
-        {
-            script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" + script;
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-            var psi = new ProcessStartInfo(Secure.Tool("powershell.exe"), "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded)
-            {
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-            };
-            using (var p = Process.Start(psi))
-            {
-                // Read as it comes, so the time limit holds even if PowerShell (or AppX) hangs.
-                var sb = new StringBuilder();
-                p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (sb) sb.AppendLine(e.Data); };
-                p.ErrorDataReceived += (s, e) => { };
-                p.BeginOutputReadLine();
-                p.BeginErrorReadLine();
-                if (p.WaitForExit(timeoutMs)) p.WaitForExit();
-                else { try { p.Kill(); } catch { } }
-                lock (sb) return sb.ToString();
-            }
-        }
-    }
-
     /// <summary>
     /// What stays installed, for removals to keep away from: every folder another program lives in (its
     /// InstallLocation and the folders of its uninstaller and icon) and the names its settings go under.
@@ -913,7 +750,7 @@ namespace Wisp
         public static List<Leftover> Find(InstalledApp app, Keep keep)
         {
             var found = new List<Leftover>();
-            if (app.Kind != AppKind.Win32) return found;
+            if (app.Kind == AppKind.Store) return OfStore(app);
             var names = new List<string>();
             string clean = CleanName(app.Name);
             if (Usable(clean)) names.Add(clean);
@@ -937,7 +774,7 @@ namespace Wisp
             {
                 try
                 {
-                    if (!Directory.Exists(dir) || !FileOps.IsSafeRoot(dir) || !seen.Add(FileOps.Norm(dir))) return;
+                    if (!Drives.HasDir(dir) || !FileOps.IsSafeRoot(dir) || !seen.Add(FileOps.Norm(dir))) return;
                     if (!LooksLike(System.IO.Path.GetFileName(dir.TrimEnd('\\')), app.Name, app.Publisher)) return;
                     if (keep.Contains(dir)) return;
                     string leaf = System.IO.Path.GetFileName(dir.TrimEnd('\\'));
@@ -999,6 +836,41 @@ namespace Wisp
                     AddKey(found, seen, app, r.Item1, r.Item2, r.Item3 + @"SOFTWARE\" + n, tick, user);
                     if (pub.Length > 0) AddKey(found, seen, app, r.Item1, r.Item2, r.Item3 + @"SOFTWARE\" + pub + @"\" + n, tick, user);
                 }
+            return found;
+        }
+
+        /// <summary>
+        /// What a removed Store app left: its own folder in the profiles of those it was removed for, wherever its data was kept.
+        /// Nothing goes by a likeness of names here: the folder bears the family name of the package, which is only this app's.
+        /// </summary>
+        static List<Leftover> OfStore(InstalledApp app)
+        {
+            var found = new List<Leftover>();
+            string family = app.PackageFamilyName;
+            if (!Regex.IsMatch(family, @"^[\w.\-]+_[0-9a-z]{13}$", RegexOptions.IgnoreCase)) return found;
+            if (StoreApps.IsInstalled(app) != false) return found;
+            Action<string, UserProfile> add = (dir, u) =>
+            {
+                try
+                {
+                    if (!Drives.IsLocal(dir) || !Directory.Exists(dir) || !FileOps.IsSafeRoot(dir)) return;
+                    found.Add(new Leftover
+                    {
+                        Kind = LeftoverKind.Folder, Path = dir, Size = FileOps.DirSize(dir), App = app.Name, Checked = true,
+                        Reason = u == null || !UserProfiles.Many ? Leftover.R("Данные приложения", "App data") : Leftover.R("Данные пользователя ", "Data of user ") + u.Name,
+                    });
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            };
+            string only = app.UserSid ?? (app.Everyone ? null : Secure.SelfSid);
+            foreach (var u in UserProfiles.All)
+            {
+                if (only != null && !string.Equals(u.Sid, only, StringComparison.OrdinalIgnoreCase)) continue;
+                add(System.IO.Path.Combine(u.Local, "Packages", family), u);
+                add(System.IO.Path.Combine(u.Local, @"Microsoft\WindowsApps", family), u);
+                foreach (var d in Drives.All()) add(System.IO.Path.Combine(d.Root, "WpSystem", u.Sid, @"AppData\Local\Packages", family), u);
+            }
             return found;
         }
 

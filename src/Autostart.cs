@@ -102,11 +102,13 @@ namespace Wisp
                 "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n" +
                 "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n" +
                 "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n" +
-                "    <Priority>7</Priority>\n" +
+                "    <Priority>5</Priority>\n" +   // (7, the default, is below normal for processor, disk and memory: the window opened from the tray stuttered)
                 "  </Settings>\n" +
                 "  <Actions Context=\"Author\"><Exec><Command>\"" + SecurityElement.Escape(InstalledExe) + "\"</Command><Arguments>/tray</Arguments></Exec></Actions>\n" +
                 "</Task>\n";
-            string tmp = Path.Combine(Path.GetTempPath(), "WispCleaner-task-" + Guid.NewGuid().ToString("N") + ".xml");
+            // In the protected folder, not in %TEMP%: there a program without administrator rights could swap the file
+            // before schtasks reads it and get a task of its own that runs as administrator.
+            string tmp = Path.Combine(InstallDir, "task-" + Guid.NewGuid().ToString("N") + ".xml");
             try
             {
                 File.WriteAllText(tmp, xml, Encoding.Unicode);

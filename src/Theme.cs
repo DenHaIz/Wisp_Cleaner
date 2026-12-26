@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
@@ -10,7 +11,12 @@ namespace Wisp
         public bool IsDark;
         public Color Bg, Surface, SurfaceAlt, Hover, Pressed, Border;
         public Color Text, TextDim, Accent, AccentText, Selected, SelectedInactive;
+        /// <summary>(As letters each of them is readable on every background of the palette: 4.5 : 1 or more.)</summary>
         public Color Danger, Success, Warning;
+        /// <summary>The accent for letters: the accent itself is too dark for them on a dark background.</summary>
+        public Color AccentInk;
+        /// <summary>The warning's yellow for what is drawn, not written: scales, dots, signs.</summary>
+        public Color Amber;
     }
 
     static class Theme
@@ -23,9 +29,9 @@ namespace Wisp
             IsDark = true,
             Bg = Hex(0x1B1C1F), Surface = Hex(0x232428), SurfaceAlt = Hex(0x2B2D31),
             Hover = Hex(0x33353B), Pressed = Hex(0x3D4048), Border = Hex(0x393B41),
-            Text = Hex(0xE6E7EA), TextDim = Hex(0x9A9DA6), Accent = Hex(0x8B5CF6), AccentText = Color.White,
+            Text = Hex(0xE6E7EA), TextDim = Hex(0xB2B5BE), Accent = Hex(0x7C4DEB), AccentInk = Hex(0xB79CFF), AccentText = Color.White,
             Selected = Hex(0x3B2E66), SelectedInactive = Hex(0x34373E),
-            Danger = Hex(0xFF6B6B), Success = Hex(0x3DD68C), Warning = Hex(0xF5B83D),
+            Danger = Hex(0xFF7B7B), Success = Hex(0x3DD68C), Warning = Hex(0xF5B83D), Amber = Hex(0xF5B83D),
         };
 
         public static readonly Palette Light = new Palette
@@ -33,9 +39,9 @@ namespace Wisp
             IsDark = false,
             Bg = Hex(0xF3F4F6), Surface = Hex(0xFFFFFF), SurfaceAlt = Hex(0xEDEEF1),
             Hover = Hex(0xE4E6EB), Pressed = Hex(0xD7DAE0), Border = Hex(0xD9DCE2),
-            Text = Hex(0x1F2328), TextDim = Hex(0x6B7280), Accent = Hex(0x7C3AED), AccentText = Color.White,
+            Text = Hex(0x1F2328), TextDim = Hex(0x545C69), Accent = Hex(0x7C3AED), AccentInk = Hex(0x6D28D9), AccentText = Color.White,
             Selected = Hex(0xEDE5FE), SelectedInactive = Hex(0xE6E8EC),
-            Danger = Hex(0xD93636), Success = Hex(0x16A34A), Warning = Hex(0xD97706),
+            Danger = Hex(0xC02626), Success = Hex(0x127A39), Warning = Hex(0x9F4A06), Amber = Hex(0xD97706),
         };
 
         public static Palette Current = Dark;
@@ -44,60 +50,59 @@ namespace Wisp
         public static float Scale = 1f;
         /// <summary>Monitor DPI scale (1 = 96 dpi).</summary>
         public static float Dpi = 1f;
-        /// <summary>Interface zoom that follows the window size (1 = default window, up to MaxZoom).</summary>
+        /// <summary>Interface zoom (1 = default window): follows the window's size, or the size picked in the menu.</summary>
         public static float Zoom = 1f;
-        public const float MaxZoom = 1.6f;
-        public static Font UiFont, UiBold, SmallFont, TitleFont, HeadFont, BigFont, Glyph, GlyphSmall, GlyphLarge, GlyphHuge;
-        public static bool HasGlyphs;
+        public const float MinZoom = 0.85f, MaxZoom = 1.5f;
+        public static Font UiFont, UiBold, SmallFont, TitleFont, HeadFont, BigFont;
+        /// <summary>The cards at the left of a page: a step larger than what stands beside them.</summary>
+        public static Font LeadFont, LeadBold;
 
-        // One font set per zoom step, kept: controls switch between them and old ones stay valid.
-        static readonly System.Collections.Generic.Dictionary<int, Font[]> fontSets = new System.Collections.Generic.Dictionary<int, Font[]>();
+        /// <summary>What each font is for, in the order of the fields above: its face and its size at zoom 1 (points).</summary>
+        static readonly string[] Faces = { "Segoe UI", "Segoe UI Semibold", "Segoe UI", "Segoe UI Semibold", "Segoe UI Semibold", "Segoe UI Semibold", "Segoe UI", "Segoe UI Semibold" };
+        static readonly float[] Points = { 9.5f, 9.5f, 9.5f, 13f, 11f, 24f, 10.5f, 11.5f };
+        // Windows draws letters in whole pixels: one font for each height, kept. Between two zoom steps most fonts stay the
+        // very same, and with them everything that was measured.
+        static readonly System.Collections.Generic.Dictionary<int, Font> fonts = new System.Collections.Generic.Dictionary<int, Font>();
+        static readonly System.Collections.Generic.Dictionary<Font, int> roles = new System.Collections.Generic.Dictionary<Font, int>();
 
         public static void Init(float dpiScale)
         {
             Dpi = dpiScale;
             Zoom = 0;
             SetZoom(1f);
-            HasGlyphs = Glyph.Name == "Segoe MDL2 Assets";
             Current = Settings.Theme == "light" ? Light : Dark;
         }
 
         /// <summary>Switches sizes and fonts to the given zoom; false when it is already in effect.</summary>
         public static bool SetZoom(float zoom)
         {
-            zoom = (float)Math.Round(Math.Max(1f, Math.Min(MaxZoom, zoom)) * 20) / 20;
+            zoom = (float)Math.Round(Math.Max(MinZoom, Math.Min(MaxZoom, zoom)) * 100) / 100;
             if (Math.Abs(zoom - Zoom) < 0.001f) return false;
             Zoom = zoom;
             Scale = Dpi * zoom;
-            int key = (int)Math.Round(zoom * 100);
-            Font[] f;
-            if (!fontSets.TryGetValue(key, out f))
-            {
-                // Font sizes are in points, which GDI already scales by DPI: only the zoom applies here.
-                f = new[]
-                {
-                    new Font("Segoe UI", 9.5f * zoom), new Font("Segoe UI Semibold", 9.5f * zoom), new Font("Segoe UI", 9f * zoom),
-                    new Font("Segoe UI Semibold", 13f * zoom), new Font("Segoe UI Semibold", 11f * zoom), new Font("Segoe UI Semibold", 24f * zoom),
-                    new Font("Segoe MDL2 Assets", 10f * zoom), new Font("Segoe MDL2 Assets", 8f * zoom),
-                    new Font("Segoe MDL2 Assets", 14f * zoom), new Font("Segoe MDL2 Assets", 26f * zoom),
-                };
-                fontSets[key] = f;
-            }
-            UiFont = f[0]; UiBold = f[1]; SmallFont = f[2]; TitleFont = f[3]; HeadFont = f[4]; BigFont = f[5];
-            Glyph = f[6]; GlyphSmall = f[7]; GlyphLarge = f[8]; GlyphHuge = f[9];
+            UiFont = FontOf(0); UiBold = FontOf(1); SmallFont = FontOf(2); TitleFont = FontOf(3); HeadFont = FontOf(4); BigFont = FontOf(5);
+            LeadFont = FontOf(6); LeadBold = FontOf(7);
             return true;
+        }
+
+        static Font FontOf(int role)
+        {
+            // (Windows takes the next whole pixel; a quarter less asks for exactly this one.)
+            int px = (int)Math.Round(Math.Ceiling(Points[role] * Dpi * 96 / 72 - 0.01) * Zoom), key = px * 16 + role;
+            Font f;
+            if (!fonts.TryGetValue(key, out f))
+            {
+                fonts[key] = f = new Font(Faces[role], (px - 0.25f) * 72 / (96 * Dpi));
+                roles[f] = role;
+            }
+            return f;
         }
 
         /// <summary>The same font role (body, bold, small...) at the current zoom; other fonts are returned as they are.</summary>
         public static Font Remap(Font font)
         {
-            Font[] now = fontSets[(int)Math.Round(Zoom * 100)];
-            foreach (var set in fontSets.Values)
-            {
-                int i = Array.IndexOf(set, font);
-                if (i >= 0) return now[i];
-            }
-            return font;
+            int role;
+            return roles.TryGetValue(font, out role) ? FontOf(role) : font;
         }
 
         public static int S(int v)
@@ -105,7 +110,7 @@ namespace Wisp
             return (int)Math.Round(v * Scale);
         }
 
-        /// <summary>Dark is the default; the choice is remembered in WispCleaner.ini.</summary>
+        /// <summary>Dark is the default; the choice is remembered.</summary>
         public static void Save()
         {
             Settings.Theme = Current.IsDark ? "dark" : "light";
@@ -172,37 +177,21 @@ namespace Wisp
         }
 
         /// <summary>
-        /// A 1 px rounded outline on a half-pixel rectangle (as cards draw it): straight sides as pixel rows and
-        /// columns, only the corner arcs anti-aliased. Looks the same as DrawRound, far less work for big cards.
+        /// A chart's line with its filling down to "bottom". The filling is drawn without smoothing: the smooth line covers
+        /// its upper edge, and smoothing an area this large took longer than all the rest of the chart.
         /// </summary>
-        public static void DrawRoundFast(Graphics g, Color color, RectangleF r, float radius)
+        public static void DrawTrend(Graphics g, Pen line, Brush fill, List<PointF> pts, float bottom)
         {
-            float d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
-            if (d <= 1 || r.Width < 40 || r.Height < 40)
-            {
-                DrawRound(g, color, r, radius);
-                return;
-            }
+            if (pts.Count < 2) return;
+            var area = new PointF[pts.Count + 2];
+            pts.CopyTo(area);
+            area[pts.Count] = new PointF(pts[pts.Count - 1].X, bottom);
+            area[pts.Count + 1] = new PointF(pts[0].X, bottom);
             var mode = g.SmoothingMode;
-            int x0 = (int)Math.Floor(r.X), y0 = (int)Math.Floor(r.Y), x1 = (int)Math.Floor(r.Right), y1 = (int)Math.Floor(r.Bottom);
-            int k = (int)Math.Ceiling(d / 2);
             g.SmoothingMode = SmoothingMode.None;
-            using (var b = new SolidBrush(color))
-            {
-                g.FillRectangle(b, x0 + k, y0, x1 - x0 - 2 * k + 1, 1);
-                g.FillRectangle(b, x0 + k, y1, x1 - x0 - 2 * k + 1, 1);
-                g.FillRectangle(b, x0, y0 + k, 1, y1 - y0 - 2 * k + 1);
-                g.FillRectangle(b, x1, y0 + k, 1, y1 - y0 - 2 * k + 1);
-            }
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var pen = new Pen(color))
-            {
-                g.DrawArc(pen, r.X, r.Y, d, d, 180, 90);
-                g.DrawArc(pen, r.Right - d, r.Y, d, d, 270, 90);
-                g.DrawArc(pen, r.Right - d, r.Bottom - d, d, d, 0, 90);
-                g.DrawArc(pen, r.X, r.Bottom - d, d, d, 90, 90);
-            }
+            g.FillPolygon(fill, area);
             g.SmoothingMode = mode;
+            g.DrawLines(line, pts.ToArray());
         }
 
         public static void DrawRound(Graphics g, Color color, RectangleF r, float radius)
@@ -210,6 +199,14 @@ namespace Wisp
             using (var path = RoundRect(r, radius))
             using (var pen = new Pen(color))
                 g.DrawPath(pen, path);
+        }
+
+        /// <summary>Round corners for a small window of its own (Windows 11; older ones leave it as it is).</summary>
+        public static void RoundCorners(IntPtr hwnd)
+        {
+            int round = 2;   // DWMWCP_ROUND
+            try { DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, ref round, 4); }
+            catch { }
         }
 
         [DllImport("dwmapi.dll")]
